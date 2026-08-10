@@ -1188,6 +1188,53 @@ TEST(FfaCuda, BatchSearchReductionBoundsEachFrequencyGroup) {
   }
 }
 
+TEST(FfaCuda, BatchSearchReductionSupportsPartialSeriesTile) {
+  if (!has_cuda_device()) {
+    GTEST_SKIP() << "CUDA device is not visible";
+  }
+
+  constexpr std::size_t capacity = 4;
+  constexpr std::size_t nseries = 3;
+  const auto plan = valid_plan();
+  std::vector<float> host_input(nseries * plan.observation.nsamples);
+  for (std::size_t index = 0; index < host_input.size(); ++index) {
+    host_input[index] = static_cast<float>((index * 23 + 11) % 41) - 20.0F;
+  }
+  gaffa::CudaDeviceBuffer<float> device_input(host_input.size());
+  ASSERT_EQ(cudaMemcpy(device_input.data(), host_input.data(),
+                       device_input.bytes(), cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  gaffa::CudaFfaProgram program(
+      plan, {},
+      gaffa::CudaFfaExecutionOptions{
+          .series_tile_size = capacity,
+          .initial_peak_buffer_bytes = 24 * 1024,
+          .max_peak_buffer_bytes = 24 * 1024,
+          .reduction = gaffa::PeakReductionOptions{
+              .top_k_per_group = 2,
+              .max_groups_per_series = 1024,
+              .frequency_tolerance_hz = 0.0,
+          },
+      });
+
+  const auto result = gaffa::search_ffa_raw_batch_cuda(
+      program,
+      gaffa::CudaTimeSeriesBatchView{
+          .data = device_input.data(),
+          .nseries = nseries,
+          .nsamples = plan.observation.nsamples,
+          .device_id = 0,
+      },
+      gaffa::FfaSearchOptions{.snr_threshold = -1000000.0F});
+
+  EXPECT_TRUE(result.complete);
+  EXPECT_TRUE(result.warnings.empty());
+  for (const auto& peak : result.peaks) {
+    EXPECT_LT(peak.series_index, nseries);
+  }
+}
+
 TEST(FfaCuda, BatchSearchReductionReportsGroupOverflow) {
   if (!has_cuda_device()) {
     GTEST_SKIP() << "CUDA device is not visible";

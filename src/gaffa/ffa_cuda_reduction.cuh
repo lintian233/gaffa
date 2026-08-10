@@ -242,12 +242,14 @@ class FfaCudaReductionWorkspace {
   FfaCudaReductionSummary reduce(std::size_t group_index,
                                  const CudaDeviceBuffer<FfaCudaPeak>& raw,
                                  std::size_t count,
+                                 std::size_t active_series_count,
                                  std::size_t max_peaks,
                                  cudaStream_t stream) {
     if (!enabled_) {
       throw std::logic_error("CUDA peak reduction is disabled");
     }
-    if (group_index >= task_offsets_.size() || count > input_capacity_) {
+    if (group_index >= task_offsets_.size() || count > input_capacity_ ||
+        active_series_count == 0 || active_series_count > series_capacity_) {
       throw std::invalid_argument("CUDA peak reduction input is out of range");
     }
     if (count == 0) {
@@ -255,7 +257,7 @@ class FfaCudaReductionWorkspace {
           .count = 0,
           .overflow = false,
           .raw_peak_limit_exceeded = false,
-          .raw_counts = std::vector<std::size_t>(series_capacity_, 0),
+          .raw_counts = std::vector<std::size_t>(active_series_count, 0),
       };
     }
     check_cuda(cudaMemsetAsync(group_counts_.data(), 0,
@@ -310,13 +312,14 @@ class FfaCudaReductionWorkspace {
     if (count_host > output_.size()) {
       throw std::logic_error("CUDA FFA reduction output count is invalid");
     }
-    std::vector<unsigned long long> raw_counts_host(series_capacity_);
+    std::vector<unsigned long long> raw_counts_host(active_series_count);
     check_cuda(cudaMemcpy(raw_counts_host.data(), raw_counts_.data(),
-                          raw_counts_.bytes(), cudaMemcpyDeviceToHost),
+                          active_series_count * sizeof(unsigned long long),
+                          cudaMemcpyDeviceToHost),
                "CUDA FFA reduction raw counts D2H");
-    std::vector<std::size_t> raw_counts_result(series_capacity_);
+    std::vector<std::size_t> raw_counts_result(active_series_count);
     bool raw_peak_limit_exceeded = false;
-    for (std::size_t series = 0; series < series_capacity_; ++series) {
+    for (std::size_t series = 0; series < active_series_count; ++series) {
       if (raw_counts_host[series] >
           std::numeric_limits<std::size_t>::max()) {
         throw std::overflow_error(

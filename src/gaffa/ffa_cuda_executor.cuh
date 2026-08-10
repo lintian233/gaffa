@@ -614,7 +614,7 @@ class CudaFfaTileRunner {
         if (!discarded) {
           const FfaCudaReductionSummary reduced = workspace_.reduction.reduce(
               group_index, workspace_.detection_compact, summary.count,
-              search_options_.max_peaks,
+              input.nseries, search_options_.max_peaks,
               program_.impl_->execution_options.stream);
           if (reduced.raw_peak_limit_exceeded) {
             throw std::runtime_error(
