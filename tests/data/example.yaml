@@ -9,21 +9,38 @@
 version: 1
 
 input:
-  path: PSR04_RLGC_2_M03_filtool_196us_01.fil
+  path: PSR03_PT20240141_20250111_G20.0-0.2-swiftcal-M01_filtool_01.fil
 
 dm_ranges:
-  # - low: 10
-  #   step: 0.5
-  #   count: 512
-  - low: 266
+  - low: 3
+    step: 0.1
+    count: 478
+
+  - low: 91.6
+    step: 0.2
+    count: 188
+
+  - low: 166.5
+    step: 0.3
+    count: 193
+
+  - low: 281.9
+    step: 0.5
+    count: 229
+
+  - low: 510.4
     step: 1.0
-    count: 512
-  # - low: 778
-  #   step: 1.0
-  #   count: 512
-  # - low: 1290
-  #   step: 2.5
-  #   count: 512
+    count: 253
+
+  - low: 1016.4
+    step: 3.0
+    count: 241
+
+  - low: 2458.4
+    step: 5.0
+    count: 60
+
+
 
 dedispersion:
   backend: cuda-subband
@@ -36,70 +53,80 @@ resources:
   native_cuda:
     max_peak_memory: 4GiB
 
+
 search:
-  dm_tile_size: 32
+  dm_tile_size: 60
+
   devices:
     native_cuda: [0, 1]
-    loki_cuda: [0, 1]
+
   ranges:
-    # - backend: native-cuda
-    #   period:
-    #     min: 0.1
-    #     max: 1.0
-    #   bins:
-    #     min: 256
-    #     max: 320
-    #   duty_cycle_max: 0.5
-    #   width_trial_spacing: 1.5
-    #   reduction:
-    #     top_k: 100
-    #     max_groups: 10000
-    #     frequency_tolerance_hz: 0.02
-    # - backend: native-cuda
-    #   period:
-    #     min: 0.005
-    #     max: 0.02
-    #   bins:
-    #     min: 25
-    #     max: 80
-    #   reduction:
-    #     top_k: 100
-    #     max_groups: 10000
-    #     frequency_tolerance_hz: 0.02
-    # - backend: native-cuda
-    #   period:
-    #     min: 1.0
-    #     max: 50
-    #   bins:
-    #     min: 512
-    #     max: 1024
-    #   reduction:
-    #     top_k: 100
-    #     max_groups: 10000
-    #     frequency_tolerance_hz: 0.02
-    - backend: loki-cuda
+    # 5-20 ms，使用更高 bins 减小周期量化步长
+    - backend: native-cuda
       period:
-        min: 0.05
-        max: 1.0
-      # SI units: accel in m/s^2, jerk in m/s^3.
+        min: 0.005
+        max: 0.020
       bins:
-        min: 120
-        max: 200
-      # Loki P-FFA requires a power-of-two search length.
-      window: truncate
+        min: 32
+        max: 40
+      duty_cycle_max: 0.40
+      width_trial_spacing: 1.5
       reduction:
         top_k: 100
         max_groups: 10000
-        # Conservative Loki phase-cell width used only for backend reduction.
-        phase_tolerance_cycles: 2
+        frequency_tolerance_hz: 0.02
 
+    # 20-100 ms
+    - backend: native-cuda
+      period:
+        min: 0.020
+        max: 0.100
+      bins:
+        min: 128
+        max: 160
+      duty_cycle_max: 0.40
+      width_trial_spacing: 1.5
+      reduction:
+        top_k: 100
+        max_groups: 10000
+        frequency_tolerance_hz: 0.02
+
+    # 100 ms-1 s
+    - backend: native-cuda
+      period:
+        min: 0.100
+        max: 1.000
+      bins:
+        min: 256
+        max: 320
+      duty_cycle_max: 0.40
+      width_trial_spacing: 1.5
+      reduction:
+        top_k: 100
+        max_groups: 10000
+        frequency_tolerance_hz: 0.02
+
+    # 1-50 s
+    - backend: native-cuda
+      period:
+        min: 1.000
+        max: 50.0
+      bins:
+        min: 320
+        max: 400
+      duty_cycle_max: 0.40
+      width_trial_spacing: 1.5
+      reduction:
+        top_k: 100
+        max_groups: 10000
+        frequency_tolerance_hz: 0.02
 preprocess:
   kind: riptide
   running_median_seconds: 5.0
 
 candidate:
   detection:
-    snr_threshold: 7.5
+    snr_threshold: 10
     max_peaks_per_dm: 0
     max_total_raw_peaks: 0
   grouping:
@@ -122,6 +149,6 @@ candidate:
     max_candidates: 0
 
 output:
-  prefix: example
+  prefix: mercer5
   print_candidates: 64
   overwrite: true

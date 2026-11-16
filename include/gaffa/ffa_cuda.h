@@ -332,10 +332,13 @@ FfaSearchResult search_ffa_raw_cuda(
 
 // Executes one already-preprocessed dense [series][sample] tile and returns
 // backend-neutral periodic peaks. series_index values are local to the tile.
+// Supply diagnostics to accept partial bounded-reduction results; otherwise
+// an incomplete search throws instead of silently discarding warnings.
 SeriesPeaks search_ffa_batch_cuda(
     CudaFfaProgram& program,
     CudaTimeSeriesBatchView batch,
-    const FfaSearchOptions& options = {});
+    const FfaSearchOptions& options = {},
+    SearchDiagnostics* diagnostics = nullptr);
 
 // CUDA counterpart to search_ffa_cpu(). The Program overload reuses immutable
 // device metadata and workspace; results are projected using the execution
@@ -343,7 +346,8 @@ SeriesPeaks search_ffa_batch_cuda(
 std::vector<PeriodicPeak> search_ffa_cuda(
     CudaFfaProgram& program,
     CudaSpan<const float> preprocessed_time_series,
-    const FfaSearchOptions& options = {});
+    const FfaSearchOptions& options = {},
+    SearchDiagnostics* diagnostics = nullptr);
 
 // One-shot host convenience wrapper. It performs one H2D transfer and creates
 // a temporary Program; repeated execution should reuse CudaFfaProgram.
@@ -352,6 +356,7 @@ std::vector<PeriodicPeak> search_ffa_cuda(
     const FfaSearchPlan& plan,
     const FfaSearchOptions& options = {},
     const CudaFfaProgramOptions& program_options = {},
-    const CudaFfaExecutionOptions& execution_options = {});
+    const CudaFfaExecutionOptions& execution_options = {},
+    SearchDiagnostics* diagnostics = nullptr);
 
 }  // namespace gaffa

@@ -3,6 +3,7 @@
 #include "gaffa/cuda_memory.h"
 #include "gaffa/time_series.h"
 #include "gaffa/time_series_cuda.h"
+#include "detail/search_diagnostics.h"
 
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>

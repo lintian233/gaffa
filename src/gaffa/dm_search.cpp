@@ -1,5 +1,7 @@
 #include "gaffa/dm_search.h"
 
+#include "detail/search_diagnostics.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -80,7 +82,8 @@ DmPeaks search_ffa_peaks_for_dm(
     const FfaSearchPlan& ffa_plan,
     const FfaSearchOptions& ffa_options,
     const PeakReductionOptions& reduction,
-    std::vector<float>& scratch) {
+    std::vector<float>& scratch,
+    SearchDiagnostics& diagnostics) {
   const std::span<const T> row = dm_row(input, dm_index);
   std::span<const float> time_series;
   if constexpr (std::is_same_v<T, float>) {
@@ -109,6 +112,8 @@ DmPeaks search_ffa_peaks_for_dm(
     FfaSearchResult reduced = reduce_ffa_peaks_cpu(
         std::move(raw.peaks), ffa_plan.observation, reduction);
     peaks = periodic_peaks_from_ffa(reduced.peaks, ffa_plan.observation);
+    diagnostics.complete = reduced.complete;
+    diagnostics.warnings = std::move(reduced.warnings);
   }
   return attach_dm_peaks(peaks, trials.values[dm_index],
                          trials.index_offset + dm_index);
@@ -118,11 +123,14 @@ template <typename T>
 DmPeaks search_dm_ffa_impl(DedispersedResultView<T> input,
                            DmTrialView trials,
                            const FfaSearchPlan& ffa_plan,
-                           const DmFfaOptions& options) {
+                           const DmFfaOptions& options,
+                           SearchDiagnostics* diagnostics) {
   validate_dedispersed_result(input);
   validate_dm_search_inputs(input.shape, trials, ffa_plan, options);
 
   DmPeaks global_peaks;
+  std::vector<SearchDiagnostics> dm_diagnostics(
+      options.reduction.enabled() ? input.shape.ndm : 0);
   std::exception_ptr error;
   std::atomic_bool has_error = false;
   const bool parallel = input.shape.ndm > 4;
@@ -138,9 +146,13 @@ DmPeaks search_dm_ffa_impl(DedispersedResultView<T> input,
         continue;
       }
       try {
+        SearchDiagnostics row_diagnostics;
         DmPeaks peaks = search_ffa_peaks_for_dm(
             input, trials, dm_index, options.preprocess, ffa_plan,
-            options.search, options.reduction, scratch);
+            options.search, options.reduction, scratch, row_diagnostics);
+        if (!dm_diagnostics.empty()) {
+          dm_diagnostics[dm_index] = std::move(row_diagnostics);
+        }
         if (!peaks.empty()) {
           local_peaks.insert(local_peaks.end(),
                              std::make_move_iterator(peaks.begin()),
@@ -168,6 +180,17 @@ DmPeaks search_dm_ffa_impl(DedispersedResultView<T> input,
     std::rethrow_exception(error);
   }
 
+  SearchDiagnostics combined;
+  for (std::size_t index = 0; index < dm_diagnostics.size(); ++index) {
+    combined.complete &= dm_diagnostics[index].complete;
+    for (const std::string& warning : dm_diagnostics[index].warnings) {
+      combined.warnings.push_back(
+          "DM trial " + std::to_string(trials.index_offset + index) + ": " +
+          warning);
+    }
+  }
+  detail::publish_search_diagnostics(std::move(combined), diagnostics);
+
   std::stable_sort(global_peaks.begin(), global_peaks.end(),
                    [](const DmPeak& lhs, const DmPeak& rhs) {
                      return lhs.dm_index < rhs.dm_index;
@@ -181,32 +204,36 @@ DmPeaks search_dm_ffa_cpu(
     DedispersedResultView<std::uint32_t> input,
     DmTrialView trials,
     const FfaSearchPlan& plan,
-    const DmFfaOptions& options) {
-  return search_dm_ffa_impl(input, trials, plan, options);
+    const DmFfaOptions& options,
+    SearchDiagnostics* diagnostics) {
+  return search_dm_ffa_impl(input, trials, plan, options, diagnostics);
 }
 
 DmPeaks search_dm_ffa_cpu(
     DedispersedResultView<float> input,
     DmTrialView trials,
     const FfaSearchPlan& plan,
-    const DmFfaOptions& options) {
-  return search_dm_ffa_impl(input, trials, plan, options);
+    const DmFfaOptions& options,
+    SearchDiagnostics* diagnostics) {
+  return search_dm_ffa_impl(input, trials, plan, options, diagnostics);
 }
 
 DmPeaks search_dm_ffa_cpu(
     const DedispersedResult<std::uint32_t>& input,
     DmTrialView trials,
     const FfaSearchPlan& plan,
-    const DmFfaOptions& options) {
-  return search_dm_ffa_cpu(input.view(), trials, plan, options);
+    const DmFfaOptions& options,
+    SearchDiagnostics* diagnostics) {
+  return search_dm_ffa_cpu(input.view(), trials, plan, options, diagnostics);
 }
 
 DmPeaks search_dm_ffa_cpu(
     const DedispersedResult<float>& input,
     DmTrialView trials,
     const FfaSearchPlan& plan,
-    const DmFfaOptions& options) {
-  return search_dm_ffa_cpu(input.view(), trials, plan, options);
+    const DmFfaOptions& options,
+    SearchDiagnostics* diagnostics) {
+  return search_dm_ffa_cpu(input.view(), trials, plan, options, diagnostics);
 }
 
 }  // namespace gaffa

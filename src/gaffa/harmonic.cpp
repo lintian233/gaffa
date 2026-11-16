@@ -12,7 +12,7 @@
 namespace gaffa {
 namespace {
 
-constexpr double kDispersionDelayMs = 4.148808e3;
+constexpr double kDispersionDelaySecondsMhz2 = 4.148808e3;
 
 struct HarmonicRatio {
   std::int32_t numerator = 1;
@@ -181,12 +181,12 @@ double dm_distance(const Candidate& parent,
       std::min(context.frequency_low_mhz, context.frequency_high_mhz);
   const double high =
       std::max(context.frequency_low_mhz, context.frequency_high_mhz);
-  const double band_delay_ms =
-      std::abs(parent.best.dm - child.best.dm) * kDispersionDelayMs *
+  const double band_delay_seconds =
+      std::abs(parent.best.dm - child.best.dm) * kDispersionDelaySecondsMhz2 *
       std::abs(1.0 / (low * low) - 1.0 / (high * high));
   const double width_seconds =
       std::min(pulse_width_seconds(parent), pulse_width_seconds(child));
-  return (band_delay_ms / 1000.0) / width_seconds;
+  return band_delay_seconds / width_seconds;
 }
 
 std::optional<HarmonicRelation> test_harmonic_relation(

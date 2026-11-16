@@ -4,9 +4,18 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace gaffa {
+
+// Completeness of a search that may discard groups under a configured memory
+// or reduction limit. List-returning native search APIs require this output
+// when accepting partial results; without it an incomplete search throws.
+struct SearchDiagnostics {
+  bool complete = true;
+  std::vector<std::string> warnings;
+};
 
 // Inclusive numeric range for a physical search parameter or candidate extent.
 struct ValueRange {

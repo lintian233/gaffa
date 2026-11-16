@@ -57,6 +57,45 @@ bool by_peak_location(const gaffa::DmPeak& lhs,
 
 }  // namespace
 
+TEST(CudaSearchPipeline, DmWrapperPreservesReductionDiagnostics) {
+  if (!has_cuda_device()) {
+    GTEST_SKIP() << "CUDA device is not visible";
+  }
+  constexpr std::size_t nsamples = 64;
+  const auto plan = pipeline_ffa_plan(nsamples);
+  const gaffa::PreprocessPlan preprocess_plan{
+      .steps = {{.kind = gaffa::PreprocessStepKind::Normalise}}};
+  gaffa::CudaPreprocessProgram preprocess(
+      preprocess_plan, {}, {.series_tile_size = 1, .max_nsamples = nsamples});
+  gaffa::CudaFfaProgram ffa(plan, {}, {
+      .series_tile_size = 1,
+      .initial_peak_buffer_bytes = 24 * 64,
+      .max_peak_buffer_bytes = 24 * 64,
+      .reduction = {.top_k_per_group = 1, .max_groups_per_series = 1}});
+  std::vector<float> input(nsamples);
+  for (std::size_t index = 0; index < nsamples; ++index) {
+    input[index] = static_cast<float>(index % 11);
+  }
+  gaffa::CudaDeviceBuffer<float> device_input(input.size());
+  ASSERT_EQ(cudaMemcpy(device_input.data(), input.data(), device_input.bytes(),
+                       cudaMemcpyHostToDevice), cudaSuccess);
+  const gaffa::MutableCudaTimeSeriesBatchView batch{
+      .data = device_input.data(), .nseries = 1,
+      .nsamples = nsamples, .device_id = 0};
+  const std::vector<double> dms{12.5};
+  gaffa::SearchDiagnostics diagnostics;
+  const auto peaks = gaffa::search_dm_ffa_cuda(
+      preprocess, ffa, batch, {.values = dms},
+      {.snr_threshold = -1000000.0F}, &diagnostics);
+  EXPECT_FALSE(peaks.empty());
+  EXPECT_FALSE(diagnostics.complete);
+  EXPECT_FALSE(diagnostics.warnings.empty());
+  EXPECT_THROW((void)gaffa::search_dm_ffa_cuda(
+                   preprocess, ffa, batch, {.values = dms},
+                   {.snr_threshold = -1000000.0F}),
+               std::runtime_error);
+}
+
 TEST(CudaSearchPipeline, DeviceDedispersionPreprocessAndFfaMatchCpu) {
   if (!has_cuda_device()) {
     GTEST_SKIP() << "CUDA device is not visible";

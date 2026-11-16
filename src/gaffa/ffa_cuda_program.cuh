@@ -366,6 +366,17 @@ void launch_program_transform_before_terminal(
   }
 }
 
+std::size_t workspace_total_bytes(const CudaFfaWorkspaceShape& shape) {
+  std::size_t bytes = sizeof(unsigned long long) + sizeof(unsigned int);
+  for (const std::size_t buffer_bytes : {
+           shape.prepared_bytes, shape.scratch_bytes, shape.output_bytes,
+           shape.detection_compact_bytes, shape.reduction_bytes}) {
+    bytes = checked_add(bytes, buffer_bytes,
+                        "CUDA FFA workspace byte size overflow");
+  }
+  return bytes;
+}
+
 struct CudaFfaWorkspace {
   CudaFfaWorkspace(const CudaFfaWorkspaceShape& workspace_shape,
                    const CudaFfaExecutionPlan& plan,
@@ -383,9 +394,7 @@ struct CudaFfaWorkspace {
     reduction = FfaCudaReductionWorkspace(
         plan, options, detection_compact.size(), device_id);
     shape.reduction_bytes = reduction.bytes();
-    shape.total_bytes = checked_add(
-        shape.total_bytes, shape.reduction_bytes,
-        "CUDA FFA workspace reduction byte size overflow");
+    shape.total_bytes = workspace_total_bytes(shape);
     if (options.workspace_bytes_limit != 0 &&
         shape.total_bytes > options.workspace_bytes_limit) {
       throw std::runtime_error(
@@ -481,17 +490,11 @@ struct CudaFfaWorkspace {
     CudaDeviceBuffer<FfaCudaPeak> replacement(capacity_records);
     FfaCudaReductionWorkspace replacement_reduction(
         plan, options, capacity_records, device_id);
-    const std::size_t previous_bytes = shape.detection_compact_bytes;
-    const std::size_t previous_reduction_bytes = shape.reduction_bytes;
     detection_compact = std::move(replacement);
     reduction = std::move(replacement_reduction);
     shape.detection_compact_bytes = detection_compact.bytes();
     shape.reduction_bytes = reduction.bytes();
-    shape.total_bytes = checked_add(
-        shape.total_bytes - previous_bytes - previous_reduction_bytes,
-        checked_add(shape.detection_compact_bytes, shape.reduction_bytes,
-                    "CUDA FFA workspace byte size overflow"),
-        "CUDA FFA workspace byte size overflow");
+    shape.total_bytes = workspace_total_bytes(shape);
   }
 
   CudaFfaWorkspaceShape shape;

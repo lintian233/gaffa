@@ -75,13 +75,28 @@ void configure_subtree_dynamic_shared_memory(std::size_t shared_bytes) {
   if (shared_bytes == 0) {
     return;
   }
-  if (shared_bytes > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-    throw std::overflow_error("CUDA FFA subtree shared memory size overflow");
+  int device_id = 0;
+  int optin_shared_bytes = 0;
+  cudaFuncAttributes attributes{};
+  check_cuda(cudaGetDevice(&device_id), "cudaGetDevice");
+  check_cuda(cudaDeviceGetAttribute(&optin_shared_bytes,
+                                    cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                                    device_id),
+             "cudaDeviceGetAttribute max opt-in shared memory");
+  check_cuda(cudaFuncGetAttributes(&attributes, ffa_subtree_transform_kernel),
+             "cudaFuncGetAttributes CUDA FFA subtree");
+  if (optin_shared_bytes <= 0 ||
+      attributes.sharedSizeBytes >= static_cast<std::size_t>(optin_shared_bytes) ||
+      shared_bytes > static_cast<std::size_t>(optin_shared_bytes) -
+                         attributes.sharedSizeBytes) {
+    throw std::runtime_error("CUDA FFA subtree exceeds device shared memory");
   }
+  // Function attributes are shared by all Programs on this device. Every
+  // preparation installs the same device limit, including smaller plans.
   check_cuda(cudaFuncSetAttribute(
                  ffa_subtree_transform_kernel,
                  cudaFuncAttributeMaxDynamicSharedMemorySize,
-                 static_cast<int>(shared_bytes)),
+                 optin_shared_bytes - static_cast<int>(attributes.sharedSizeBytes)),
              "cudaFuncSetAttribute CUDA FFA subtree shared memory");
 }
 

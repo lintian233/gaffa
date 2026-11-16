@@ -23,8 +23,8 @@ struct FfaSearchOptions {
 
 struct FfaSearchResult {
   std::vector<FfaPeak> peaks;
-  // CUDA bounded reduction may return a partial result with diagnostics. CPU
-  // search always leaves this true and the warning list empty.
+  // Bounded CPU or CUDA reduction may return a partial result with diagnostics.
+  // Unreduced CPU search leaves this true and the warning list empty.
   bool complete = true;
   std::vector<std::string> warnings;
 };

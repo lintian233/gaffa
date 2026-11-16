@@ -146,8 +146,25 @@ TEST(TimeSeries, OutputSpanMustMatchDownsampledSize) {
 
 TEST(TimeSeries, DownsampledVarianceMatchesKnownCases) {
   EXPECT_NEAR(gaffa::downsampled_variance(16, 2.0), 2.0, 1.0e-12);
-  EXPECT_NEAR(gaffa::downsampled_variance(16, 4.0), 10.0, 1.0e-12);
+  EXPECT_NEAR(gaffa::downsampled_variance(16, 4.0), 4.0, 1.0e-12);
   EXPECT_NEAR(gaffa::downsampled_variance(8, 2.5), 2.5 - 1.0 / 3.0,
               1.0e-12);
   EXPECT_NEAR(gaffa::downsampled_variance(5, 2.5), 5.0 / 3.0, 1.0e-12);
+}
+
+TEST(TimeSeries, IntegerDownsampleVarianceMatchesSquaredWeights) {
+  constexpr std::size_t nsamples = 64;
+  for (const double factor : {2.0, 3.0, 4.0, 8.0, 16.0}) {
+    std::vector<float> basis(nsamples, 0.0F);
+    double variance = 0.0;
+    for (std::size_t index = 0; index < nsamples; ++index) {
+      basis[index] = 1.0F;
+      const auto output = gaffa::downsample_weighted_sum_cpu(basis, factor);
+      variance += static_cast<double>(output.front()) * output.front();
+      basis[index] = 0.0F;
+    }
+    EXPECT_DOUBLE_EQ(gaffa::downsampled_variance(nsamples, factor), variance);
+    EXPECT_NEAR(gaffa::downsampled_variance(nsamples, factor + 1.0e-10),
+                variance, 1.0e-8);
+  }
 }

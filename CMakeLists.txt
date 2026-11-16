@@ -334,6 +334,12 @@ if(BUILD_TESTING)
     cli/gaffa_search
   )
   gtest_discover_tests(gaffa_search_progress_tests)
+  add_test(
+    NAME GaffaSearchPipeline.PreservesCpuReductionWarnings
+    COMMAND "${Python_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/check_gaffa_search_pipeline.py"
+      $<TARGET_FILE:gaffa_search>
+  )
 endif()
 
 file(GLOB GAFFA_BENCHMARK_SOURCES CONFIGURE_DEPENDS

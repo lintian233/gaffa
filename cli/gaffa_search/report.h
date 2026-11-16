@@ -35,6 +35,7 @@ struct CandidateRow {
 
 struct Report {
   std::filesystem::path input;
+  double start_mjd = 0.0;
   std::size_t observation_nsamples = 0;
   double tsamp_seconds = 0.0;
   double observation_seconds = 0.0;

@@ -289,7 +289,8 @@ gaffa::DmPeaks run_native_cpu(
     const gaffa::DedispersedResult<ValueT>& dedispersed,
     const DmRangeRuntime& dm_range, const SearchRangeConfig& search,
     const Config& config, double tsamp,
-    std::optional<std::size_t> peak_limit) {
+    std::optional<std::size_t> peak_limit,
+    gaffa::SearchDiagnostics& diagnostics) {
   const auto begin = detail::DebugClock::now();
   if (search.window_mode != WindowMode::Truncate) {
     throw std::invalid_argument(
@@ -310,7 +311,7 @@ gaffa::DmPeaks run_native_cpu(
               .max_peaks = config.candidate.detection.max_peaks_per_dm,
           },
           .reduction = search.reduction,
-      });
+      }, &diagnostics);
   if (peak_limit && peaks.size() > *peak_limit) {
     throw std::runtime_error("maximum total raw peak limit exceeded");
   }
@@ -691,14 +692,18 @@ void run_dm_range(const gaffa::FilterbankData& filterbank,
                                    total_units);
       }
       switch (backend) {
-        case Backend::NativeCpu:
+        case Backend::NativeCpu: {
+          gaffa::SearchDiagnostics diagnostics;
           run.peaks = run_native_cpu(
               dedispersed, dm_range, search, config,
-              filterbank.header.tsamp, peak_limit);
+              filterbank.header.tsamp, peak_limit, diagnostics);
+          run.complete = diagnostics.complete;
+          run.warnings = std::move(diagnostics.warnings);
           if (progress != nullptr) {
             progress->complete_search_units();
           }
           break;
+        }
         case Backend::NativeCuda:
           {
             CudaSearchResult search_result = run_cuda_phase(
@@ -813,6 +818,7 @@ FileResult search_file(const Config& config,
   }
   FileResult result;
   result.input = input;
+  result.start_mjd = filterbank.header.tstart;
   result.observation_nsamples =
       static_cast<std::size_t>(filterbank.header.nsamples);
   result.tsamp_seconds = filterbank.header.tsamp;
@@ -839,18 +845,17 @@ FileResult search_file(const Config& config,
   if (progress != nullptr) {
     progress->begin_candidate(raw.peaks.size());
   }
-  const auto candidates = gaffa::make_candidates_cpu(
+  result.candidates = gaffa::make_candidates_cpu(
       raw.peaks,
       make_harmonic_context(filterbank.header, candidate_duration),
       make_candidate_options(config));
   DEBUGPRINT("candidate end path=" << input.string()
                                     << " raw_peaks=" << raw.peaks.size()
                                     << " candidates="
-                                    << candidates.selected.size()
+                                    << result.candidates.selected.size()
                                     << " host_seconds="
                                     << detail::debug_seconds(candidate_begin));
   result.raw_peak_count = raw.peaks.size();
-  result.candidates = std::move(candidates);
   result.search_runs = std::move(raw.runs);
   result.complete = raw.complete;
   result.warnings = std::move(raw.warnings);
@@ -864,8 +869,12 @@ FileResult search_file(const Config& config,
         .elapsed_seconds = result.timing.candidate_seconds,
         .raw_peaks = result.raw_peak_count,
         .candidate_groups = result.candidates.candidate_set.candidates.size(),
-        .harmonic_relations =
-            result.candidates.harmonic_relations.size(),
+        .harmonic_relations = static_cast<std::size_t>(std::count_if(
+            result.candidates.harmonic_relations.begin(),
+            result.candidates.harmonic_relations.end(),
+            [](const gaffa::HarmonicRelation& relation) {
+              return relation.is_harmonic;
+            })),
         .final_candidates = result.candidates.selected.size(),
     });
     progress->finish_file();

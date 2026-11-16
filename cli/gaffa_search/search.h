@@ -47,6 +47,10 @@ struct SearchRunInfo {
 
 struct FileResult {
   std::filesystem::path input;
+  // Filterbank observation start time in Modified Julian Date. This is file
+  // metadata and is intentionally separate from PeriodicMotion's relative
+  // reference_time_seconds.
+  double start_mjd = 0.0;
   std::size_t observation_nsamples = 0;
   double tsamp_seconds = 0.0;
   double observation_seconds = 0.0;

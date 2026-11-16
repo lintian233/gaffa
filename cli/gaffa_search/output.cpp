@@ -194,6 +194,9 @@ void write_summary(std::ostream& output, const Config& config,
             "============\n\n"
          << "File: " << report.input.string() << "\n\n"
             "Observation\n"
+            "  start MJD   "
+         << std::setprecision(std::numeric_limits<double>::max_digits10)
+         << report.start_mjd << "\n"
             "  samples     "
          << report.observation_nsamples << "\n"
             "  tsamp       "
@@ -268,8 +271,10 @@ void write_human_report(std::ostream& output, const Config& config,
 }
 
 void write_csv(std::ostream& output, const Report& report) {
+  output << std::setprecision(std::numeric_limits<double>::max_digits10);
   output << "# gaffa candidate file\n"
          << "# input," << csv_value(report.input.string()) << '\n'
+         << "# start_mjd," << report.start_mjd << '\n'
          << "# raw_peaks," << report.raw_peak_count << '\n'
          << "# final_candidates," << report.selected_count << '\n'
          << "# complete," << (report.complete ? "true" : "false") << '\n';
@@ -282,7 +287,6 @@ void write_csv(std::ostream& output, const Report& report) {
             "reference_time_seconds,motion_order,phase_bin,phase_bins,"
             "boxcar_width_bins,duty_cycle,members,dm_min,dm_max,"
             "dm_index_min,dm_index_max\n";
-  output << std::setprecision(std::numeric_limits<double>::max_digits10);
   for (const CandidateRow& row : report.candidates) {
     output << row.rank << ',' << row.candidate_id << ',' << row.dm << ','
            << row.snr << ',' << row.period_seconds << ','

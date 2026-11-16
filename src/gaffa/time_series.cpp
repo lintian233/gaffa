@@ -133,8 +133,10 @@ double downsampled_variance(std::size_t nsamples, double factor) {
     return factor - 1.0 / 3.0;
   }
 
-  return std::pow(whole - 1.0, 2.0) +
-         (2.0 / 3.0) * std::pow(fractional_span, 2.0) - fractional_span + 1.0;
+  // For an integer factor the weighted sum contains `whole` unit-variance
+  // samples. The short fractional-span correction must be continuous there.
+  return whole + (2.0 / 3.0) * fractional_span * fractional_span -
+         fractional_span;
 }
 
 void downsample_weighted_sum_cpu(std::span<const float> input,

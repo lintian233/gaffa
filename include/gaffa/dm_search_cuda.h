@@ -11,11 +11,14 @@ namespace gaffa {
 // series with the native CUDA FFA backend, and attaches physical DM identity.
 // Both programs must use the same device and stream. The function is
 // synchronous because compact peaks are returned in host memory.
+// Supply diagnostics to accept partial bounded-reduction results; otherwise
+// an incomplete search throws.
 DmPeaks search_dm_ffa_cuda(
     CudaPreprocessProgram& preprocess,
     CudaFfaProgram& ffa,
     MutableCudaTimeSeriesBatchView batch,
     DmTrialView trials,
-    const FfaSearchOptions& options = {});
+    const FfaSearchOptions& options = {},
+    SearchDiagnostics* diagnostics = nullptr);
 
 }  // namespace gaffa

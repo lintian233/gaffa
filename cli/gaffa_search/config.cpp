@@ -407,15 +407,17 @@ void validate_config(const Config& config) {
 
 void print_usage(const char* program) {
   std::cerr
-      << "Usage:\n  " << program << " --config FILE\n  " << program
+      << "Usage:\n  " << program
+      << " --config FILE [-f FILE_OR_DIR] [--cand PATH]\n  " << program
       << " --input FILE_OR_DIR --dm-range LOW:STEP:COUNT"
          " --search BACKEND:PMIN:PMAX:BMIN:BMAX[:WINDOW] [options]\n\n"
-      << "Configuration modes are mutually exclusive.\n"
-      << "YAML mode reads one complete configuration from FILE.\n\n"
+      << "YAML mode reads one complete configuration from FILE; only the\n"
+         "input and candidate output paths may be overridden on the command line.\n\n"
       << "BACKEND: native (Native CUDA), native-cpu, or loki-cuda\n"
       << "WINDOW: truncate or zero-pad; relevant to Loki and defaults to truncate\n"
       << "FILE_OR_DIR: one filterbank file, or a directory whose regular .fil files are scanned\n"
       << "Options:\n"
+      << "  -f, --input PATH         Input file or directory; may override YAML input\n"
       << "  --dm-range VALUE          Repeatable DM range\n"
       << "  --search VALUE            Repeatable search range\n"
       << "  --search-accel ID:MIN:MAX Loki acceleration range in m/s^2\n"
@@ -462,20 +464,54 @@ Config parse_arguments(int argc, char** argv) {
     print_usage(argv[0]);
     std::exit(0);
   }
-  bool has_config = false;
-  std::string_view config_path;
+  std::optional<std::string_view> config_path;
   for (int index = 1; index < argc; ++index) {
     if (std::string_view(argv[index]) == "--config") {
-      if (has_config || index + 1 >= argc || index != 1 || argc != 3) {
+      if (config_path || index + 1 >= argc) {
         throw std::invalid_argument(
-            "--config FILE cannot be combined with other command-line options");
+            "--config requires exactly one configuration file");
       }
-      has_config = true;
-      config_path = argv[index + 1];
+      config_path = argv[++index];
     }
   }
-  if (has_config) {
-    return load_yaml_config(config_path);
+  if (config_path) {
+    Config config = load_yaml_config(*config_path);
+    bool input_override_seen = false;
+    bool candidate_output_override_seen = false;
+    for (int index = 1; index < argc; ++index) {
+      const std::string_view argument(argv[index]);
+      auto require_value = [&](const char* option) -> std::string_view {
+        if (index + 1 >= argc) {
+          throw std::invalid_argument(std::string(option) +
+                                      " requires a value");
+        }
+        return argv[++index];
+      };
+      if (argument == "--config") {
+        ++index;
+      } else if (argument == "-f" || argument == "--input") {
+        if (input_override_seen) {
+          throw std::invalid_argument(
+              "input override was specified more than once");
+        }
+        config.input = std::filesystem::path(require_value(
+            argument == "-f" ? "-f" : "--input"));
+        input_override_seen = true;
+      } else if (argument == "--cand") {
+        if (candidate_output_override_seen) {
+          throw std::invalid_argument(
+              "--cand output override was specified more than once");
+        }
+        config.candidate_output =
+            std::filesystem::path(require_value("--cand"));
+        candidate_output_override_seen = true;
+      } else {
+        throw std::invalid_argument(
+            "--config can only be combined with -f/--input and --cand");
+      }
+    }
+    validate_config(config);
+    return config;
   }
 
   Config config;
@@ -493,8 +529,8 @@ Config parse_arguments(int argc, char** argv) {
     if (argument == "--help" || argument == "-h") {
       print_usage(argv[0]);
       std::exit(0);
-    } else if (argument == "--input") {
-      config.input = require_value("--input");
+    } else if (argument == "-f" || argument == "--input") {
+      config.input = require_value(argument == "-f" ? "-f" : "--input");
     } else if (argument == "--dm-range") {
       config.dm_ranges.push_back(parse_dm_range(require_value("--dm-range")));
     } else if (argument == "--search") {

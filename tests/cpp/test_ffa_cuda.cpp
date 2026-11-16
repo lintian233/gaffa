@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <map>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -45,6 +46,14 @@ gaffa::FfaSearchPlan valid_plan() {
           make_task(2.0, 1024, 8, 8, 128),
       },
       .width_trials = {1, 2, 3},
+  };
+}
+
+gaffa::FfaSearchPlan reduction_boundary_plan() {
+  return {
+      .observation = {.nsamples = 4096, .tsamp_seconds = 1.0},
+      .tasks = {make_task(1.0, 4096, 128, 128, 32)},
+      .width_trials = {1},
   };
 }
 
@@ -950,7 +959,8 @@ TEST(FfaCuda, EstimatesWorkspaceFromPlan) {
   EXPECT_EQ(shape.detection_compact_bytes, 4 * 48 * 24);
   EXPECT_EQ(shape.total_bytes,
             shape.prepared_bytes + shape.scratch_bytes + shape.output_bytes +
-                shape.detection_compact_bytes);
+                shape.detection_compact_bytes + sizeof(unsigned long long) +
+                sizeof(unsigned int));
 }
 
 TEST(FfaCuda, EstimatesWorkspaceFromExecutionPlan) {
@@ -997,7 +1007,57 @@ TEST(FfaCuda, EstimatesReductionWorkspaceBeforeAllocation) {
   EXPECT_EQ(
       shape.total_bytes,
       shape.prepared_bytes + shape.scratch_bytes + shape.output_bytes +
-          shape.detection_compact_bytes + shape.reduction_bytes);
+          shape.detection_compact_bytes + shape.reduction_bytes +
+          sizeof(unsigned long long) + sizeof(unsigned int));
+}
+
+TEST(FfaCuda, ReductionWorkspaceMatchesEstimateAndExactBudget) {
+  if (!has_cuda_device()) {
+    GTEST_SKIP() << "CUDA device is not visible";
+  }
+  const auto plan = reduction_boundary_plan();
+  gaffa::CudaFfaExecutionOptions options{
+      .series_tile_size = 1,
+      .initial_peak_buffer_bytes = 24 * 128,
+      .max_peak_buffer_bytes = 24 * 128,
+      .reduction = {.top_k_per_group = 1, .max_groups_per_series = 1024},
+  };
+  const auto estimate = gaffa::estimate_ffa_cuda_workspace(
+      gaffa::make_ffa_cuda_execution_plan(plan), options);
+  options.workspace_bytes_limit = estimate.total_bytes;
+  const gaffa::CudaFfaProgram program(plan, {}, options);
+  EXPECT_EQ(program.workspace_shape().total_bytes, estimate.total_bytes);
+  EXPECT_EQ(program.workspace_shape().reduction_bytes, estimate.reduction_bytes);
+}
+
+TEST(FfaCuda, ReductionPeakGrowthIncludesSortWorkspaceInBudget) {
+  if (!has_cuda_device()) {
+    GTEST_SKIP() << "CUDA device is not visible";
+  }
+  const auto plan = reduction_boundary_plan();
+  gaffa::CudaFfaExecutionOptions options{
+      .series_tile_size = 1,
+      .initial_peak_buffer_bytes = 24,
+      .max_peak_buffer_bytes = 24 * 128,
+      .reduction = {.top_k_per_group = 1, .max_groups_per_series = 1024},
+  };
+  const auto estimate = gaffa::estimate_ffa_cuda_workspace(
+      gaffa::make_ffa_cuda_execution_plan(plan), options);
+  options.workspace_bytes_limit = estimate.total_bytes + 24 * 127;
+  gaffa::CudaFfaProgram program(plan, {}, options);
+  const std::vector<float> input(plan.observation.nsamples, 0.0F);
+  gaffa::CudaDeviceBuffer<float> device_input(input.size());
+  ASSERT_EQ(cudaMemcpy(device_input.data(), input.data(), device_input.bytes(),
+                       cudaMemcpyHostToDevice), cudaSuccess);
+  const auto result = gaffa::search_ffa_raw_batch_cuda(
+      program, {.data = device_input.data(), .nseries = 1,
+                .nsamples = input.size(), .device_id = 0},
+      {.snr_threshold = -1000000.0F});
+  EXPECT_FALSE(result.complete);
+  ASSERT_FALSE(result.warnings.empty());
+  EXPECT_NE(result.warnings.front().find("workspace_bytes_limit"),
+            std::string::npos);
+  EXPECT_EQ(program.workspace_shape().total_bytes, estimate.total_bytes);
 }
 
 TEST(FfaCuda, RejectsInvalidWorkspaceInputs) {
@@ -1186,6 +1246,131 @@ TEST(FfaCuda, BatchSearchReductionBoundsEachFrequencyGroup) {
   for (const auto& peak : result.peaks) {
     EXPECT_LT(peak.series_index, nseries);
   }
+}
+
+TEST(FfaCuda, ReductionKeepsMaximumFrequencyAndSeparatesSeries) {
+  if (!has_cuda_device()) {
+    GTEST_SKIP() << "CUDA device is not visible";
+  }
+  constexpr std::size_t nseries = 2;
+  const auto plan = reduction_boundary_plan();
+  std::vector<float> input(nseries * plan.observation.nsamples);
+  for (std::size_t index = 0; index < input.size(); ++index) {
+    const float scale = index < plan.observation.nsamples ? 1.0F : 4.0F;
+    input[index] = scale * (static_cast<float>((index * 19 + 5) % 37) - 18.0F);
+  }
+  gaffa::CudaDeviceBuffer<float> device_input(input.size());
+  ASSERT_EQ(cudaMemcpy(device_input.data(), input.data(), device_input.bytes(),
+                       cudaMemcpyHostToDevice), cudaSuccess);
+  const gaffa::PeakReductionOptions reduction{
+      .top_k_per_group = 1, .max_groups_per_series = 1024};
+  gaffa::CudaFfaProgram program(plan, {}, {
+      .series_tile_size = nseries,
+      .initial_peak_buffer_bytes = 24 * 256,
+      .max_peak_buffer_bytes = 24 * 256,
+      .reduction = reduction});
+  const auto result = gaffa::search_ffa_raw_batch_cuda(
+      program, {.data = device_input.data(), .nseries = nseries,
+                .nsamples = plan.observation.nsamples, .device_id = 0},
+      {.snr_threshold = -1000000.0F});
+  EXPECT_TRUE(result.complete);
+  EXPECT_TRUE(result.warnings.empty());
+  const double tolerance = 1.0 / plan.observation.duration_seconds();
+  const auto bucket = [tolerance](double frequency) {
+    return static_cast<std::uint64_t>(std::floor(frequency / tolerance));
+  };
+  std::map<std::pair<std::size_t, std::uint64_t>, float> actual;
+  for (const auto& peak : result.peaks) {
+    ASSERT_LT(peak.series_index, nseries);
+    EXPECT_TRUE(actual.emplace(
+        std::make_pair(peak.series_index, bucket(peak.peak.frequency)),
+        peak.peak.snr).second);
+  }
+  for (std::size_t series = 0; series < nseries; ++series) {
+    auto raw = gaffa::search_ffa_raw_cpu(
+        std::span<const float>(input).subspan(
+            series * plan.observation.nsamples, plan.observation.nsamples),
+        plan, {.snr_threshold = -1000000.0F});
+    const auto expected = gaffa::reduce_ffa_peaks_cpu(
+        std::move(raw.peaks), plan.observation, reduction);
+    for (const auto& peak : expected.peaks) {
+      const auto found = actual.find({series, bucket(peak.frequency)});
+      ASSERT_NE(found, actual.end());
+      EXPECT_FLOAT_EQ(found->second, peak.snr);
+      actual.erase(found);
+    }
+  }
+  EXPECT_TRUE(actual.empty());
+}
+
+TEST(FfaCuda, PreparingAnotherProgramDoesNotLowerSharedMemoryLimit) {
+  if (!has_cuda_device()) {
+    GTEST_SKIP() << "CUDA device is not visible";
+  }
+  const auto plan = reduction_boundary_plan();
+  gaffa::CudaFfaProgram large(plan, {}, {.series_tile_size = 1});
+  const gaffa::FfaSearchPlan small{
+      .observation = {.nsamples = 64, .tsamp_seconds = 1.0},
+      .tasks = {make_task(1.0, 64, 2, 2, 32)},
+      .width_trials = {1}};
+  const gaffa::FfaTransformShape shape{.rows = 128, .bins = 32};
+  std::vector<float> input(plan.observation.nsamples);
+  for (std::size_t index = 0; index < input.size(); ++index) {
+    input[index] = static_cast<float>((index * 19 + 7) % 43) - 21.0F;
+  }
+  const auto expected = expected_transform(input, 1, shape);
+  {
+    gaffa::CudaFfaProgram other(small, {}, {.series_tile_size = 1});
+    EXPECT_EQ(transform_with_program_on_cuda(large, 0, 0, input, 1, shape),
+              expected);
+    other.prepare(plan);
+    other.prepare(small);
+    EXPECT_EQ(transform_with_program_on_cuda(large, 0, 0, input, 1, shape),
+              expected);
+  }
+  EXPECT_EQ(transform_with_program_on_cuda(large, 0, 0, input, 1, shape), expected);
+}
+
+TEST(FfaCuda, CanonicalSearchPreservesReductionDiagnostics) {
+  if (!has_cuda_device()) {
+    GTEST_SKIP() << "CUDA device is not visible";
+  }
+  const auto plan = reduction_boundary_plan();
+  const std::vector<float> input(plan.observation.nsamples, 0.0F);
+  gaffa::CudaDeviceBuffer<float> device_input(input.size());
+  ASSERT_EQ(cudaMemcpy(device_input.data(), input.data(), device_input.bytes(),
+                       cudaMemcpyHostToDevice), cudaSuccess);
+  const gaffa::CudaFfaExecutionOptions execution{
+      .series_tile_size = 1,
+      .initial_peak_buffer_bytes = 24 * 128,
+      .max_peak_buffer_bytes = 24 * 128,
+      .reduction = {.top_k_per_group = 1, .max_groups_per_series = 1}};
+  gaffa::CudaFfaProgram program(plan, {}, execution);
+  const gaffa::CudaTimeSeriesBatchView batch{
+      .data = device_input.data(), .nseries = 1,
+      .nsamples = input.size(), .device_id = 0};
+  const auto series = static_cast<const gaffa::CudaDeviceBuffer<float>&>(
+      device_input).as_span(0);
+  const gaffa::FfaSearchOptions options{.snr_threshold = -1000000.0F};
+  gaffa::SearchDiagnostics diagnostics;
+  EXPECT_FALSE(gaffa::search_ffa_batch_cuda(program, batch, options,
+                                           &diagnostics).empty());
+  EXPECT_FALSE(diagnostics.complete);
+  EXPECT_FALSE(diagnostics.warnings.empty());
+  EXPECT_THROW((void)gaffa::search_ffa_batch_cuda(program, batch, options),
+               std::runtime_error);
+  EXPECT_FALSE(gaffa::search_ffa_cuda(program, series, options,
+                                     &diagnostics).empty());
+  EXPECT_FALSE(diagnostics.complete);
+  EXPECT_THROW((void)gaffa::search_ffa_cuda(program, series, options),
+               std::runtime_error);
+  EXPECT_FALSE(gaffa::search_ffa_cuda(input, plan, options, {}, execution,
+                                     &diagnostics).empty());
+  EXPECT_FALSE(diagnostics.complete);
+  EXPECT_TRUE(gaffa::search_ffa_batch_cuda(
+      program, batch, {.snr_threshold = 1000000.0F}, &diagnostics).empty());
+  EXPECT_TRUE(diagnostics.complete);
+  EXPECT_TRUE(diagnostics.warnings.empty());
 }
 
 TEST(FfaCuda, BatchSearchReductionSupportsPartialSeriesTile) {

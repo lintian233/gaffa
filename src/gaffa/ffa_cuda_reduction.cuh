@@ -15,6 +15,9 @@ struct FfaCudaReductionRef {
 
 static_assert(sizeof(FfaCudaReductionRef) == 16);
 
+constexpr unsigned int kReductionCapacityOverflow = 1U;
+constexpr unsigned int kReductionInvalidInput = 2U;
+
 struct FfaCudaReductionSummary {
   std::size_t count = 0;
   bool overflow = false;
@@ -22,16 +25,31 @@ struct FfaCudaReductionSummary {
   std::vector<std::size_t> raw_counts;
 };
 
+__device__ void invalidate_ffa_reduction_ref(
+    std::size_t index, FfaCudaReductionRef* refs, float* scores,
+    unsigned int* status) {
+  refs[index] = FfaCudaReductionRef{
+      .group_key = UINT64_MAX,
+      .raw_index = static_cast<std::uint32_t>(index),
+      .snr = -INFINITY,
+  };
+  scores[index] = -INFINITY;
+  atomicOr(status, kReductionInvalidInput);
+}
+
 __global__ void build_ffa_reduction_refs_kernel(
     const FfaCudaPeak* raw_peaks,
     const FfaCudaReductionTask* tasks,
     std::size_t task_offset,
+    std::size_t task_count,
     std::size_t count,
+    std::size_t series_count,
     double frequency_tolerance_hz,
     std::uint64_t frequency_bucket_count,
     FfaCudaReductionRef* refs,
     float* scores,
-    unsigned long long* raw_counts) {
+    unsigned long long* raw_counts,
+    unsigned int* status) {
   const std::size_t index =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (index >= count) {
@@ -39,6 +57,10 @@ __global__ void build_ffa_reduction_refs_kernel(
   }
 
   const FfaCudaPeak peak = raw_peaks[index];
+  if (peak.series_index >= series_count || peak.task_index >= task_count) {
+    invalidate_ffa_reduction_ref(index, refs, scores, status);
+    return;
+  }
   atomicAdd(raw_counts + peak.series_index, 1ULL);
   const FfaCudaReductionTask task = tasks[task_offset + peak.task_index];
   double period = task.effective_tsamp * static_cast<double>(task.bins);
@@ -49,8 +71,13 @@ __global__ void build_ffa_reduction_refs_kernel(
                          static_cast<double>(task.rows - 1));
   }
   const double frequency = 1.0 / period;
-  const std::uint64_t frequency_bucket = static_cast<std::uint64_t>(
-      floor(frequency / frequency_tolerance_hz));
+  const double bucket = floor(frequency / frequency_tolerance_hz);
+  if (!isfinite(bucket) || bucket < 0.0 ||
+      bucket >= static_cast<double>(frequency_bucket_count)) {
+    invalidate_ffa_reduction_ref(index, refs, scores, status);
+    return;
+  }
+  const std::uint64_t frequency_bucket = static_cast<std::uint64_t>(bucket);
   const std::uint64_t group_key =
       static_cast<std::uint64_t>(peak.series_index) *
           frequency_bucket_count +
@@ -79,6 +106,7 @@ __global__ void select_ffa_reduction_peaks_kernel(
     const FfaCudaPeak* raw_peaks,
     std::size_t count,
     std::uint64_t frequency_bucket_count,
+    std::size_t series_count,
     std::size_t top_k,
     std::size_t max_groups_per_series,
     std::size_t output_capacity,
@@ -96,9 +124,13 @@ __global__ void select_ffa_reduction_peaks_kernel(
   const std::uint64_t group_key = sorted_group_keys[index];
   const std::size_t series =
       static_cast<std::size_t>(group_key / frequency_bucket_count);
+  if (series >= series_count) {
+    atomicOr(overflow, kReductionInvalidInput);
+    return;
+  }
   const std::size_t group_index = atomicAdd(group_counts + series, 1U);
   if (group_index >= max_groups_per_series) {
-    atomicExch(overflow, 1U);
+    atomicOr(overflow, kReductionCapacityOverflow);
     return;
   }
 
@@ -108,7 +140,7 @@ __global__ void select_ffa_reduction_peaks_kernel(
     }
     const unsigned long long write_index = atomicAdd(output_count, 1ULL);
     if (write_index >= output_capacity) {
-      atomicExch(overflow, 1U);
+      atomicOr(overflow, kReductionCapacityOverflow);
       continue;
     }
     output[write_index] = raw_peaks[sorted_refs[index + rank].raw_index];
@@ -149,10 +181,9 @@ std::uint64_t native_frequency_bucket_count(
     for (const auto& task_layout : group.tasks) {
       const auto& task = task_layout.task;
       const double bins = static_cast<double>(task.bins);
-      const double shift = static_cast<double>(task.rows_eval - 1);
-      const double denominator =
-          task.rows <= 1 ? bins : bins - shift / static_cast<double>(task.rows - 1);
-      const double period = task.effective_tsamp * bins * bins / denominator;
+      // Trial periods increase with shift, so shift zero has the highest
+      // frequency. The key's series stride must cover that endpoint.
+      const double period = task.effective_tsamp * bins * bins / bins;
       maximum_frequency = std::max(maximum_frequency, 1.0 / period);
     }
   }
@@ -274,10 +305,14 @@ class FfaCudaReductionWorkspace {
 
     const unsigned int blocks = checked_grid_dim(
         (count + 255U) / 256U, "CUDA FFA reduction encode grid overflow");
+    const std::size_t task_end = group_index + 1 < task_offsets_.size()
+                                     ? task_offsets_[group_index + 1]
+                                     : task_metadata_.size();
     build_ffa_reduction_refs_kernel<<<blocks, 256, 0, stream>>>(
         raw.data(), task_metadata_device_.data(), task_offsets_[group_index],
-        count, frequency_tolerance_hz_, frequency_bucket_count_, refs_a_.data(),
-        scores_a_.data(), raw_counts_.data());
+        task_end - task_offsets_[group_index], count, active_series_count,
+        frequency_tolerance_hz_, frequency_bucket_count_, refs_a_.data(),
+        scores_a_.data(), raw_counts_.data(), overflow_.data());
     check_cuda(cudaGetLastError(), "CUDA FFA reduction encode launch");
 
     std::size_t temp_bytes = temp_storage_.bytes();
@@ -295,8 +330,8 @@ class FfaCudaReductionWorkspace {
 
     select_ffa_reduction_peaks_kernel<<<blocks, 256, 0, stream>>>(
         group_keys_b_.data(), refs_a_.data(), raw.data(), count,
-        frequency_bucket_count_, top_k_, max_groups_, output_.size(),
-        group_counts_.data(), output_count_.data(), overflow_.data(),
+        frequency_bucket_count_, active_series_count, top_k_, max_groups_,
+        output_.size(), group_counts_.data(), output_count_.data(), overflow_.data(),
         output_.data());
     check_cuda(cudaGetLastError(), "CUDA FFA reduction select launch");
     check_cuda(cudaStreamSynchronize(stream), "CUDA FFA reduction synchronize");
@@ -309,6 +344,9 @@ class FfaCudaReductionWorkspace {
     check_cuda(cudaMemcpy(&overflow_host, overflow_.data(), sizeof(overflow_host),
                           cudaMemcpyDeviceToHost),
                "CUDA FFA reduction overflow D2H");
+    if ((overflow_host & kReductionInvalidInput) != 0) {
+      throw std::logic_error("CUDA FFA reduction received invalid peak coordinates");
+    }
     if (count_host > output_.size()) {
       throw std::logic_error("CUDA FFA reduction output count is invalid");
     }
@@ -332,7 +370,7 @@ class FfaCudaReductionWorkspace {
     }
     return FfaCudaReductionSummary{
         .count = static_cast<std::size_t>(count_host),
-        .overflow = overflow_host != 0,
+        .overflow = (overflow_host & kReductionCapacityOverflow) != 0,
         .raw_peak_limit_exceeded = raw_peak_limit_exceeded,
         .raw_counts = std::move(raw_counts_result),
     };
@@ -344,6 +382,9 @@ class FfaCudaReductionWorkspace {
 
  private:
   void allocate(std::size_t capacity) {
+    if (capacity > std::numeric_limits<std::uint32_t>::max()) {
+      throw std::overflow_error("CUDA FFA reduction raw index exceeds uint32_t");
+    }
     CudaDeviceBuffer<FfaCudaReductionTask> metadata(task_metadata_.size());
     if (!task_metadata_.empty()) {
       check_cuda(cudaMemcpy(metadata.data(), task_metadata_.data(),
@@ -417,6 +458,9 @@ std::size_t estimate_ffa_cuda_reduction_bytes(
     throw std::invalid_argument(
         "CUDA peak reduction requires a non-empty input capacity and "
         "max_groups_per_series > 0");
+  }
+  if (input_capacity > std::numeric_limits<std::uint32_t>::max()) {
+    throw std::overflow_error("CUDA FFA reduction raw index exceeds uint32_t");
   }
 
   double tolerance_hz = 0.0;

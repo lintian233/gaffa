@@ -200,3 +200,23 @@ TEST(HarmonicFiltering, ReturnsCandidateIndicesAndAppliesCap) {
       candidates.candidates[filtered.front()].best.peak.motion.frequency_hz,
       1.0);
 }
+
+TEST(HarmonicFlagging, DmDistanceUsesSecondsForMhzFrequencies) {
+  const auto candidates = candidate_set({
+      dm_peak(10.0, 0, 1.0, 30.0F),
+      dm_peak(110.0, 1, 2.0, 20.0F),
+  });
+  const std::size_t child = find_frequency(candidates, 2.0);
+  // A delta-DM of 100 across 1000--1500 MHz gives 0.2304893 s of delay.
+  // The narrower pulse is 0.5 s * 0.02 = 0.01 s wide.
+  const double expected_distance = 0.23048933333333333 / 0.01;
+  const auto diagnostic = gaffa::flag_harmonics_cpu(
+      candidates, context(), {.dm_distance_max = 30.0});
+  ASSERT_TRUE(diagnostic[child].is_harmonic);
+  EXPECT_NEAR(diagnostic[child].dm_distance, expected_distance, 1.0e-10);
+
+  const auto strict = gaffa::flag_harmonics_cpu(candidates, context());
+  EXPECT_FALSE(strict[child].is_harmonic);
+  const auto selected = gaffa::remove_harmonics_cpu(candidates, strict);
+  EXPECT_EQ(selected.size(), 2U);
+}

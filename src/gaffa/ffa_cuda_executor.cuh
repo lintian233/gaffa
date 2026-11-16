@@ -395,14 +395,7 @@ CudaFfaWorkspaceShape estimate_ffa_cuda_workspace(
   shape.reduction_bytes = estimate_ffa_cuda_reduction_bytes(
       plan, options,
       shape.detection_compact_bytes / sizeof(FfaCudaPeak));
-  shape.total_bytes = checked_add(
-      checked_add(
-          checked_add(shape.prepared_bytes, shape.scratch_bytes,
-                      "CUDA FFA workspace byte size overflow"),
-          shape.output_bytes, "CUDA FFA workspace byte size overflow"),
-      checked_add(shape.detection_compact_bytes, shape.reduction_bytes,
-                  "CUDA FFA workspace byte size overflow"),
-      "CUDA FFA workspace byte size overflow");
+  shape.total_bytes = workspace_total_bytes(shape);
 
   if (options.workspace_bytes_limit != 0 &&
       shape.total_bytes > options.workspace_bytes_limit) {
@@ -938,11 +931,12 @@ class CudaFfaTileRunner {
     const std::size_t next_bytes = checked_multiply(
         next_records, sizeof(FfaCudaPeak),
         "CUDA FFA peak buffer byte size overflow");
+    CudaFfaWorkspaceShape next_shape = workspace_.shape;
+    next_shape.detection_compact_bytes = next_bytes;
+    next_shape.reduction_bytes = estimate_ffa_cuda_reduction_bytes(
+        program_.execution_plan(), options, next_records);
     if (options.workspace_bytes_limit != 0 &&
-        checked_add(workspace_.shape.total_bytes -
-                        workspace_.shape.detection_compact_bytes,
-                    next_bytes, "CUDA FFA workspace byte size overflow") >
-            options.workspace_bytes_limit) {
+        workspace_total_bytes(next_shape) > options.workspace_bytes_limit) {
       throw CudaFfaCapacityError(
           "CUDA FFA compact peak buffer growth exceeds workspace_bytes_limit");
     }
@@ -1155,9 +1149,13 @@ FfaSearchResult search_ffa_raw_cuda(
 SeriesPeaks search_ffa_batch_cuda(
     CudaFfaProgram& program,
     CudaTimeSeriesBatchView batch,
-    const FfaSearchOptions& options) {
-  const FfaBatchSearchResult raw =
+    const FfaSearchOptions& options,
+    SearchDiagnostics* diagnostics) {
+  FfaBatchSearchResult raw =
       search_ffa_raw_batch_cuda(program, batch, options);
+  detail::publish_search_diagnostics(
+      {.complete = raw.complete, .warnings = std::move(raw.warnings)},
+      diagnostics);
 
   std::vector<FfaPeak> ffa_peaks;
   ffa_peaks.reserve(raw.peaks.size());
@@ -1181,9 +1179,13 @@ SeriesPeaks search_ffa_batch_cuda(
 std::vector<PeriodicPeak> search_ffa_cuda(
     CudaFfaProgram& program,
     CudaSpan<const float> preprocessed_time_series,
-    const FfaSearchOptions& options) {
-  const FfaSearchResult raw =
+    const FfaSearchOptions& options,
+    SearchDiagnostics* diagnostics) {
+  FfaSearchResult raw =
       search_ffa_raw_cuda(program, preprocessed_time_series, options);
+  detail::publish_search_diagnostics(
+      {.complete = raw.complete, .warnings = std::move(raw.warnings)},
+      diagnostics);
   return periodic_peaks_from_ffa(
       raw.peaks, program.execution_plan().observation());
 }
@@ -1193,7 +1195,8 @@ std::vector<PeriodicPeak> search_ffa_cuda(
     const FfaSearchPlan& plan,
     const FfaSearchOptions& options,
     const CudaFfaProgramOptions& program_options,
-    const CudaFfaExecutionOptions& execution_options) {
+    const CudaFfaExecutionOptions& execution_options,
+    SearchDiagnostics* diagnostics) {
   if (preprocessed_time_series.empty()) {
     throw std::invalid_argument("CUDA FFA time series must not be empty");
   }
@@ -1213,5 +1216,5 @@ std::vector<PeriodicPeak> search_ffa_cuda(
       program,
       static_cast<const CudaDeviceBuffer<float>&>(device_samples)
           .as_span(program_options.device_id),
-      options);
+      options, diagnostics);
 }

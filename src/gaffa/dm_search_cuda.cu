@@ -46,13 +46,14 @@ DmPeaks search_dm_ffa_cuda(CudaPreprocessProgram& preprocess,
                            CudaFfaProgram& ffa,
                            MutableCudaTimeSeriesBatchView batch,
                            DmTrialView trials,
-                           const FfaSearchOptions& options) {
+                           const FfaSearchOptions& options,
+                           SearchDiagnostics* diagnostics) {
   validate_dm_ffa_cuda_inputs(preprocess, ffa, batch, trials);
   preprocess_time_series_batch_inplace_cuda(preprocess, batch);
 
   SeriesPeaks periodic;
   try {
-    periodic = search_ffa_batch_cuda(ffa, batch.as_const(), options);
+    periodic = search_ffa_batch_cuda(ffa, batch.as_const(), options, diagnostics);
   } catch (...) {
     const std::exception_ptr search_error = std::current_exception();
     preprocess.synchronize();

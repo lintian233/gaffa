@@ -434,6 +434,57 @@ TEST(GaffaSearchConfig, RejectsConfigCombinedWithLegacyOptions) {
   EXPECT_THROW(parse({"gaffa_search", "--config"}), std::invalid_argument);
 }
 
+TEST(GaffaSearchConfig, AllowsConfigRuntimeInputAndOutputOverrides) {
+  TemporaryYaml yaml(R"(
+version: 1
+input: {path: yaml-observation.fil}
+dm_ranges: [{low: 0.0, step: 1.0, count: 2}]
+search:
+  ranges:
+    - backend: native-cpu
+      period: {min: 0.1, max: 1.0}
+      bins: {min: 16, max: 32}
+)");
+
+  const auto config = parse({
+      "gaffa_search", "--cand", "results/override", "-f",
+      "override-observation.fil", "--config", yaml.path().string(),
+  });
+
+  EXPECT_EQ(config.input, "override-observation.fil");
+  ASSERT_TRUE(config.candidate_output.has_value());
+  EXPECT_EQ(*config.candidate_output, "results/override");
+}
+
+TEST(GaffaSearchConfig, AcceptsShortInputAliasWithoutConfig) {
+  const auto config = parse({
+      "gaffa_search", "-f", "observation.fil", "--dm-range", "0:1:2",
+      "--search", "native-cpu:0.1:1.0:16:32",
+  });
+
+  EXPECT_EQ(config.input, "observation.fil");
+  ASSERT_EQ(config.dm_ranges.size(), 1U);
+  ASSERT_EQ(config.search_ranges.size(), 1U);
+}
+
+TEST(GaffaSearchConfig, RejectsSearchOptionsWithConfig) {
+  TemporaryYaml yaml(R"(
+version: 1
+input: {path: yaml-observation.fil}
+dm_ranges: [{low: 0.0, step: 1.0, count: 2}]
+search:
+  ranges:
+    - backend: native-cpu
+      period: {min: 0.1, max: 1.0}
+      bins: {min: 16, max: 32}
+)");
+
+  EXPECT_THROW(
+      parse({"gaffa_search", "--config", yaml.path().string(),
+             "--search", "native-cpu:0.1:1.0:16:32"}),
+      std::invalid_argument);
+}
+
 TEST(GaffaSearchConfig, RejectsUnknownYamlKeysAndInvalidWindow) {
   TemporaryYaml unknown(R"(
 version: 1

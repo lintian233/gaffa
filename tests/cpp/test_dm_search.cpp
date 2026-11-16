@@ -261,3 +261,38 @@ TEST(DmSearch, RejectsInvalidInputs) {
                    input, {.values = dms}, small_plan(4), bad_options),
                std::invalid_argument);
 }
+
+TEST(DmSearch, ReductionDiagnosticsSurviveParallelDmSearch) {
+  constexpr std::size_t ndm = 6;
+  gaffa::DedispersedResult<float> input{
+      .data = std::vector<float>(ndm * 8, 0.0F),
+      .shape = {.ndm = ndm, .nsamples = 8}};
+  for (std::size_t series = 0; series < ndm; ++series) {
+    input.data[series * 8 + 3] = 5.0F;
+    input.data[series * 8 + 7] = 5.0F;
+  }
+  const std::vector<double> dms{10, 20, 30, 40, 50, 60};
+  const gaffa::DmTrialView trials{.values = dms, .index_offset = 12};
+  const auto plan = small_plan();
+  gaffa::DmFfaOptions options{
+      .search = {.snr_threshold = -1000000.0F},
+      .reduction = {.top_k_per_group = 1, .max_groups_per_series = 1}};
+  gaffa::SearchDiagnostics diagnostics;
+  const auto peaks = gaffa::search_dm_ffa_cpu(
+      input, trials, plan, options, &diagnostics);
+  EXPECT_EQ(peaks.size(), ndm);
+  EXPECT_FALSE(diagnostics.complete);
+  ASSERT_EQ(diagnostics.warnings.size(), ndm);
+  for (std::size_t index = 0; index < ndm; ++index) {
+    EXPECT_NE(diagnostics.warnings[index].find(
+                  "DM trial " + std::to_string(12 + index) + ":"),
+              std::string::npos);
+  }
+  EXPECT_THROW((void)gaffa::search_dm_ffa_cpu(input, trials, plan, options),
+               std::runtime_error);
+  options.search.snr_threshold = 1000000.0F;
+  EXPECT_TRUE(gaffa::search_dm_ffa_cpu(input.view(), trials, plan, options,
+                                     &diagnostics).empty());
+  EXPECT_TRUE(diagnostics.complete);
+  EXPECT_TRUE(diagnostics.warnings.empty());
+}

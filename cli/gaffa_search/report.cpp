@@ -83,6 +83,7 @@ const char* motion_order_name(gaffa::MotionOrder order) noexcept {
 Report make_report(const FileResult& result) {
   Report report;
   report.input = result.input;
+  report.start_mjd = result.start_mjd;
   report.observation_nsamples = result.observation_nsamples;
   report.tsamp_seconds = result.tsamp_seconds;
   report.observation_seconds = result.observation_seconds;
@@ -95,7 +96,12 @@ Report make_report(const FileResult& result) {
   report.raw_peak_count = result.raw_peak_count;
   report.candidate_count = candidate_set.candidates.size();
   report.selected_count = candidate_result.selected.size();
-  report.harmonic_relation_count = candidate_result.harmonic_relations.size();
+  report.harmonic_relation_count = std::count_if(
+      candidate_result.harmonic_relations.begin(),
+      candidate_result.harmonic_relations.end(),
+      [](const gaffa::HarmonicRelation& relation) {
+        return relation.is_harmonic;
+      });
   report.complete = result.complete;
   report.warnings = result.warnings;
 

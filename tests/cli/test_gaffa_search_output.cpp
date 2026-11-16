@@ -11,6 +11,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -50,6 +51,7 @@ gaffa_search::FileResult make_result() {
 
   gaffa_search::FileResult result;
   result.observation_nsamples = 1024;
+  result.start_mjd = 60432.123456789012;
   result.tsamp_seconds = 1.0 / 1024.0;
   result.observation_seconds = 1.0;
   result.raw_peak_count = 1;
@@ -88,6 +90,30 @@ std::filesystem::path temporary_directory() {
   return path;
 }
 
+double metadata_value(const std::string& text, std::string_view key) {
+  const std::string prefix = "# " + std::string(key) + ",";
+  const std::size_t begin = text.find(prefix);
+  EXPECT_NE(begin, std::string::npos);
+  if (begin == std::string::npos) {
+    return 0.0;
+  }
+  const std::size_t value_begin = begin + prefix.size();
+  const std::size_t end = text.find('\n', value_begin);
+  return std::stod(text.substr(value_begin, end - value_begin));
+}
+
+double report_value(const std::string& text, std::string_view label) {
+  const std::string prefix = std::string(label);
+  const std::size_t begin = text.find(prefix);
+  EXPECT_NE(begin, std::string::npos);
+  if (begin == std::string::npos) {
+    return 0.0;
+  }
+  const std::size_t value_begin = begin + prefix.size();
+  const std::size_t end = text.find('\n', value_begin);
+  return std::stod(text.substr(value_begin, end - value_begin));
+}
+
 }  // namespace
 
 TEST(GaffaSearchOutput, BuildsFinalCandidateRows) {
@@ -99,6 +125,39 @@ TEST(GaffaSearchOutput, BuildsFinalCandidateRows) {
   EXPECT_DOUBLE_EQ(report.candidates.front().period_seconds, 0.5);
   EXPECT_DOUBLE_EQ(report.candidates.front().dm_min, 101.5);
   EXPECT_EQ(report.candidates.front().member_count, 1U);
+  EXPECT_DOUBLE_EQ(report.start_mjd, 60432.123456789012);
+}
+
+TEST(GaffaSearchOutput, CountsOnlyFlaggedHarmonicRelations) {
+  auto result = make_result();
+  result.candidates.harmonic_relations.resize(3);
+  result.candidates.harmonic_relations[1].is_harmonic = true;
+  EXPECT_EQ(gaffa_search::make_report(result).harmonic_relation_count, 1U);
+  result.candidates.harmonic_relations[1].is_harmonic = false;
+  EXPECT_EQ(gaffa_search::make_report(result).harmonic_relation_count, 0U);
+}
+
+TEST(GaffaSearchOutput, FileResultTakesOwnershipOfCandidateStorage) {
+  auto source = make_result();
+  auto* members = source.candidates.candidate_set.members.data();
+  auto* candidates = source.candidates.candidate_set.candidates.data();
+  gaffa_search::FileResult destination;
+  destination.candidates = std::move(source.candidates);
+  EXPECT_EQ(destination.candidates.candidate_set.members.data(), members);
+  EXPECT_EQ(destination.candidates.candidate_set.candidates.data(), candidates);
+}
+
+TEST(GaffaSearchOutput, RendersIncompleteSearchAndWarnings) {
+  auto result = make_result();
+  result.complete = false;
+  result.warnings = {"DM trial 12: reduction discarded frequency groups"};
+  const auto report = gaffa_search::make_report(result);
+  EXPECT_FALSE(report.complete);
+  EXPECT_EQ(report.warnings, result.warnings);
+  std::ostringstream output;
+  gaffa_search::render_human_report(output, {}, report, 0);
+  EXPECT_NE(output.str().find("complete           no"), std::string::npos);
+  EXPECT_NE(output.str().find(result.warnings.front()), std::string::npos);
 }
 
 TEST(GaffaSearchOutput, StdoutLimitDoesNotChangeReport) {
@@ -184,6 +243,8 @@ TEST(GaffaSearchOutput, WritesCompleteCandidateAndReportFiles) {
                                    std::istreambuf_iterator<char>());
   EXPECT_NE(candidate_text.find("rank,candidate_id,dm"),
             std::string::npos);
+  EXPECT_NEAR(metadata_value(candidate_text, "start_mjd"),
+              60432.123456789012, 1e-12);
   EXPECT_NE(candidate_text.find("101.5"), std::string::npos);
 
   std::ifstream report_input(report_path);
@@ -191,6 +252,8 @@ TEST(GaffaSearchOutput, WritesCompleteCandidateAndReportFiles) {
                                 std::istreambuf_iterator<char>());
   EXPECT_NE(report_text.find("GAFFA SEARCH\n============"),
             std::string::npos);
+  EXPECT_NEAR(report_value(report_text, "  start MJD   "),
+              60432.123456789012, 1e-12);
   EXPECT_NE(report_text.find("showing            1 of 1"),
             std::string::npos);
 
