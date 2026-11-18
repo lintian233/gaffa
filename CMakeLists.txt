@@ -17,6 +17,7 @@ option(GAFFA_ENABLE_LOKI
        "Build optional Loki P-FFA backend and integration tests" OFF)
 option(GAFFA_BUNDLE_LOKI
        "Bundle the Loki shared runtime into the Python package" OFF)
+option(GAFFA_BUILD_EXPERIMENTS "Build opt-in algorithm experiments" OFF)
 set(GAFFA_LOKI_LICENSE_FILE "" CACHE FILEPATH
     "Path to the Loki license file when bundling its runtime")
 
@@ -461,3 +462,7 @@ else()
   set(GAFFA_RUNTIME_INSTALL_DIR "${CMAKE_INSTALL_BINDIR}")
 endif()
 install(TARGETS gaffa_search RUNTIME DESTINATION "${GAFFA_RUNTIME_INSTALL_DIR}")
+
+if(GAFFA_BUILD_EXPERIMENTS)
+  add_subdirectory(experiments)
+endif()

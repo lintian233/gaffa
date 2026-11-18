@@ -1,0 +1,18 @@
+set shell := ["bash", "-cu"]
+set working-directory := ".."
+
+build_dir := "build/experiments"
+bin := build_dir / "bin"
+dev_env := "source env/dev.sh &&"
+
+configure:
+    just deps-release
+    {{ dev_env }} cmake -S . -B {{ build_dir }} -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE="$PWD/build/conan/release/conan_toolchain.cmake" \
+        -DCMAKE_BUILD_TYPE=Release -DGAFFA_BUILD_EXPERIMENTS=ON -DBUILD_TESTING=ON
+
+build: configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_experiments
+
+test: build
+    {{ dev_env }} ctest --test-dir {{ build_dir }} -L '^experiment$' --output-on-failure

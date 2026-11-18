@@ -172,6 +172,8 @@ test-all: test-python test-cpp test-cuda
 
 # Benchmarks
 
+mod experiments
+
 bench-filterbank: build-benchmarks
     {{ dev_env }} /usr/bin/time -v {{ release_dir }}/gaffa_filterbank_read_benchmark all tests/data/basedata_240M.fil 1
     {{ dev_env }} /usr/bin/time -v {{ release_dir }}/gaffa_filterbank_read_benchmark all tests/data/PT2023_0192_Mercer_5_20231221_c8_t4_filtool_01.fil 1
