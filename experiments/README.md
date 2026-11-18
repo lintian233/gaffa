@@ -18,3 +18,19 @@ require a visible GPU. Give large experiments an explicit output directory
 outside the repository, or under the ignored `reports/` directory. Keep
 source code, small fixtures and reproduction instructions in Git, not generated
 time series, measurement sets or profiler captures.
+
+## FFA experiments
+
+- `bench-ffa-sampling`: trial sampling versus estimated pulse loss.
+- `bench-ffa-graph`: fixed-bin dependency pruning versus the exact transform.
+- `bench-ffa-merge`: experimental CUDA merge fusion versus the production
+  kernels. Its target alone compiles the private headers for the reference.
+- `bench-ffa-tiling`: full batch versus serial tiles using one prepared CUDA
+  program and fixed buffers. Both timings use CUDA events on the same stream;
+  input upload and validation are outside the measurements.
+
+Small transform check:
+
+```sh
+just experiments bench-ffa-tiling 137 511 7 3 1 0 validate
+```

@@ -16,3 +16,23 @@ build: configure
 
 test: build
     {{ dev_env }} ctest --test-dir {{ build_dir }} -L '^experiment$' --output-on-failure
+
+bench-ffa-sampling file="tests/data/PT2023_0192_Mercer_5_20231221_c8_t4_filtool_01.fil" dm="1032" period_min="0.05" period_max="1" ndm="4" iterations="3" max_loss="0.1" min_duty="0.02" max_samples="0": configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_ffa_sampling_benchmark
+    {{ dev_env }} /usr/bin/time -v {{ bin }}/gaffa_ffa_sampling_benchmark "{{ file }}" {{ dm }} {{ period_min }} {{ period_max }} {{ ndm }} {{ iterations }} {{ max_loss }} {{ min_duty }} {{ max_samples }}
+
+bench-ffa-graph file="tests/data/PT2023_0192_Mercer_5_20231221_c8_t4_filtool_01.fil" bins="256" dm="1032" period_min="0.06" period_max="1" phase_budgets="0,0.5,1,2,4,8,16" probe_tasks="3" iterations="3" max_samples="0" output="reports/experiments/ffa-graph": configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_ffa_graph_benchmark
+    {{ dev_env }} /usr/bin/time -v {{ bin }}/gaffa_ffa_graph_benchmark "{{ file }}" --bins {{ bins }} --dm {{ dm }} --period-min {{ period_min }} --period-max {{ period_max }} --phase-budgets "{{ phase_budgets }}" --probe-tasks {{ probe_tasks }} --iterations {{ iterations }} --max-samples {{ max_samples }} --output "{{ output }}"
+
+bench-ffa-merge *args: configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_ffa_merge_benchmark
+    {{ dev_env }} /usr/bin/time -v {{ bin }}/gaffa_ffa_merge_benchmark {{ args }}
+
+test-ffa-merge: configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_ffa_merge_benchmark
+    {{ dev_env }} {{ bin }}/gaffa_ffa_merge_benchmark --self-test
+
+bench-ffa-tiling rows="73242" bins="256" nseries="32" compute_series="4" iterations="5" warmup="1" validate="no-validate": configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_ffa_tiling_benchmark
+    {{ dev_env }} /usr/bin/time -v {{ bin }}/gaffa_ffa_tiling_benchmark {{ rows }} {{ bins }} {{ nseries }} {{ compute_series }} {{ iterations }} {{ warmup }} {{ validate }}

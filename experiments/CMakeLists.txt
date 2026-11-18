@@ -20,3 +20,5 @@ function(gaffa_add_experiment_test target)
   target_link_libraries(${target} PRIVATE GTest::gtest_main)
   gtest_discover_tests(${target} PROPERTIES LABELS experiment)
 endfunction()
+
+add_subdirectory(ffa)
