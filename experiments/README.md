@@ -40,3 +40,11 @@ just experiments bench-ffa-tiling 137 511 7 3 1 0 validate
 [PRESTO whitening](whitening/presto_whitening.md) compares the reference
 frequency-domain whitening with the current running-median preprocessing.
 Both paths use the same GAFFA FFA search.
+
+## Injection validation
+
+[Pulse suite](pulse_suite/pulse_suite.md) covers metadata planning, waveform
+generation, paired CUDA searches and offline reports. The
+[small injection pilot](pulse_suite/pulse_injection.md) can validate this
+workflow without materializing a full suite. Existing data and resume
+markers remain compatible after the directory move.

@@ -45,3 +45,50 @@ test-presto-whitening: configure
     {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_whitening_tests gaffa_presto_whitening_benchmark
     {{ dev_env }} {{ bin }}/gaffa_whitening_tests
     {{ dev_env }} {{ bin }}/gaffa_presto_whitening_benchmark --self-test
+
+pulse_suite := "experiments/pulse_suite"
+
+test-pulse-injection: configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_injection_tests gaffa_pulse_injection_benchmark
+    {{ dev_env }} {{ bin }}/gaffa_injection_tests
+    {{ dev_env }} {{ bin }}/gaffa_pulse_injection_benchmark --self-test
+    {{ dev_env }} python -m pytest -q {{ pulse_suite }}/tests/test_injection_summary.py
+
+bench-pulse-injection output *args: configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_pulse_injection_benchmark
+    {{ dev_env }} OMP_NUM_THREADS=4 {{ bin }}/gaffa_pulse_injection_benchmark "{{ output }}" {{ args }}
+
+report-pulse-injection output *args:
+    {{ dev_env }} python {{ pulse_suite }}/summarize_injections.py "{{ output }}" {{ args }}
+
+plan-pulse-suite output:
+    {{ dev_env }} python {{ pulse_suite }}/pulse_suite.py "{{ output }}"
+
+plan-pulse-extension output baseline *args:
+    {{ dev_env }} python {{ pulse_suite }}/pulse_suite_extension.py "{{ output }}" --baseline "{{ baseline }}" {{ args }}
+
+verify-pulse-extension output:
+    {{ dev_env }} python {{ pulse_suite }}/pulse_suite_extension.py "{{ output }}" --verify-inputs
+
+test-pulse-suite: configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_pulse_suite_tests gaffa_pulse_suite_benchmark
+    {{ dev_env }} ctest --test-dir {{ build_dir }} -R '^(PulseSuite\.|Experiment\.PulseSuite(Python)?$)' --output-on-failure
+
+generate-pulse-suite output tier="10" device="0" *args: configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_pulse_suite_benchmark
+    {{ dev_env }} python {{ pulse_suite }}/pulse_suite.py "{{ output }}" --verify
+    {{ dev_env }} {{ bin }}/gaffa_pulse_suite_benchmark "{{ output }}" generate {{ tier }} {{ device }} {{ args }}
+
+run-pulse-suite output tier="10" device="0" *args: configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_pulse_suite_benchmark
+    {{ dev_env }} python {{ pulse_suite }}/pulse_suite.py "{{ output }}" --verify
+    {{ dev_env }} OMP_NUM_THREADS=4 {{ bin }}/gaffa_pulse_suite_benchmark "{{ output }}" run {{ tier }} {{ device }} {{ args }}
+
+report-pulse-suite output tier="10" *args:
+    {{ dev_env }} python {{ pulse_suite }}/summarize_pulse_suite.py "{{ output }}" --tier {{ tier }} {{ args }}
+
+report-pulse-extension output shards="1":
+    {{ dev_env }} python {{ pulse_suite }}/summarize_pulse_extension.py "{{ output }}" --shards {{ shards }}
+
+analyze-pulse-extension input output *args:
+    {{ dev_env }} python {{ pulse_suite }}/analyze_search.py "{{ input }}" "{{ output }}" {{ args }}

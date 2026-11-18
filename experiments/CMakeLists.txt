@@ -23,3 +23,4 @@ endfunction()
 
 add_subdirectory(ffa)
 add_subdirectory(whitening)
+add_subdirectory(pulse_suite)
