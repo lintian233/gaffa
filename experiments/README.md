@@ -34,3 +34,9 @@ Small transform check:
 ```sh
 just experiments bench-ffa-tiling 137 511 7 3 1 0 validate
 ```
+
+## Preprocessing
+
+[PRESTO whitening](whitening/presto_whitening.md) compares the reference
+frequency-domain whitening with the current running-median preprocessing.
+Both paths use the same GAFFA FFA search.

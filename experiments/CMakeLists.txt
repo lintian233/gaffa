@@ -22,3 +22,4 @@ function(gaffa_add_experiment_test target)
 endfunction()
 
 add_subdirectory(ffa)
+add_subdirectory(whitening)

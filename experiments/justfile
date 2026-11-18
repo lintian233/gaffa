@@ -36,3 +36,12 @@ test-ffa-merge: configure
 bench-ffa-tiling rows="73242" bins="256" nseries="32" compute_series="4" iterations="5" warmup="1" validate="no-validate": configure
     {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_ffa_tiling_benchmark
     {{ dev_env }} /usr/bin/time -v {{ bin }}/gaffa_ffa_tiling_benchmark {{ rows }} {{ bins }} {{ nseries }} {{ compute_series }} {{ iterations }} {{ warmup }} {{ validate }}
+
+bench-presto-whitening file="tests/data/PT2023_0192_Mercer_5_20231221_c8_t4_filtool_01.fil" *args: configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_presto_whitening_benchmark
+    {{ dev_env }} {{ bin }}/gaffa_presto_whitening_benchmark "{{ file }}" {{ args }}
+
+test-presto-whitening: configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_whitening_tests gaffa_presto_whitening_benchmark
+    {{ dev_env }} {{ bin }}/gaffa_whitening_tests
+    {{ dev_env }} {{ bin }}/gaffa_presto_whitening_benchmark --self-test
