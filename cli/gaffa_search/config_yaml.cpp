@@ -416,12 +416,17 @@ void parse_resources(const YAML::Node& root, Config& config) {
     return;
   }
   require_map(native_cuda, "resources.native_cuda");
-  reject_unknown_keys(native_cuda, {"max_peak_memory"},
+  reject_unknown_keys(native_cuda, {"max_peak_memory", "max_preprocess_memory"},
                       "resources.native_cuda");
   if (native_cuda["max_peak_memory"]) {
     config.resources.native_cuda.max_peak_memory_bytes = byte_size(
         native_cuda["max_peak_memory"],
         "resources.native_cuda.max_peak_memory");
+  }
+  if (native_cuda["max_preprocess_memory"]) {
+    config.resources.native_cuda.max_preprocess_memory_bytes = byte_size(
+        native_cuda["max_preprocess_memory"],
+        "resources.native_cuda.max_preprocess_memory");
   }
 }
 
@@ -469,9 +474,10 @@ void parse_preprocess(const YAML::Node& root, Config& config) {
                       "preprocess");
   config.preprocess = optional_scalar<std::string>(
       node, "kind", config.preprocess, "preprocess.kind");
-  config.running_median_seconds = optional_scalar<double>(
-      node, "running_median_seconds", config.running_median_seconds,
-      "preprocess.running_median_seconds");
+  if (const auto median = node["running_median_seconds"]) {
+    config.running_median_seconds =
+        scalar<double>(median, "preprocess.running_median_seconds");
+  }
 }
 
 void parse_candidate(const YAML::Node& root, Config& config) {

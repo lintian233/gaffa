@@ -214,7 +214,7 @@ void write_summary(std::ostream& output, const Config& config,
             "  dm tile size       "
          << config.dm_tile_size << "\n"
             "  preprocess         "
-         << config.preprocess << "\n\n";
+         << effective_preprocess(config) << "\n\n";
 
   write_search_ranges(output, config);
   output << "\nTiming\n"

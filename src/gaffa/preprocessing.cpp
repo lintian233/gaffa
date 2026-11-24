@@ -177,11 +177,22 @@ void apply_preprocess_step(const PreprocessStep& step,
     case PreprocessStepKind::Normalise:
       normalise_cpu(input, output, step.normalise);
       return;
+    case PreprocessStepKind::WhitenPresto:
+      throw std::invalid_argument("PRESTO whitening requires CUDA");
   }
   throw std::invalid_argument("unknown preprocess step kind");
 }
 
 }  // namespace
+
+PreprocessPlan make_presto_preprocess_plan(double tsamp) {
+  validate_positive_finite(tsamp, "PRESTO tsamp must be finite and > 0");
+  return PreprocessPlan{.steps = {
+      PreprocessStep{.kind = PreprocessStepKind::WhitenPresto,
+                     .presto = {.tsamp = tsamp}},
+      PreprocessStep{.kind = PreprocessStepKind::Normalise},
+  }};
+}
 
 DetrendRunningMedianOptions running_median_window_seconds(
     double window_seconds,

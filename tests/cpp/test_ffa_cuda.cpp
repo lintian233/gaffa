@@ -3,6 +3,7 @@
 #include "gaffa/cuda_memory.h"
 #include "gaffa/ffa.h"
 #include "gaffa/ffa_plan.h"
+#include "gaffa/preprocessing_cuda.h"
 #include "gaffa/time_series.h"
 #include "gaffa/vector_add.hpp"
 
@@ -1058,6 +1059,152 @@ TEST(FfaCuda, ReductionPeakGrowthIncludesSortWorkspaceInBudget) {
   EXPECT_NE(result.warnings.front().find("workspace_bytes_limit"),
             std::string::npos);
   EXPECT_EQ(program.workspace_shape().total_bytes, estimate.total_bytes);
+}
+
+TEST(FfaCuda, PeakGrowthReserveCountsBothReplacementAndPreviousStorage) {
+  if (!has_cuda_device()) GTEST_SKIP();
+  const auto plan = reduction_boundary_plan();
+  const auto layout = gaffa::make_ffa_cuda_execution_plan(plan);
+  gaffa::CudaFfaExecutionOptions options{
+      .series_tile_size = 1,
+      .initial_peak_buffer_bytes = 24 * 2,
+      .max_peak_buffer_bytes = 24 * 128,
+      .reduction = {.top_k_per_group = 1, .max_groups_per_series = 1024},
+  };
+  const gaffa::CudaFfaProgram program(plan, {}, options);
+  const auto peak_storage = [&](std::size_t bytes) {
+    auto opts = options;
+    opts.initial_peak_buffer_bytes = bytes;
+    const auto shape = gaffa::estimate_ffa_cuda_workspace(layout, opts);
+    EXPECT_EQ(shape.detection_compact_bytes, bytes);
+    return shape.detection_compact_bytes + shape.reduction_bytes;
+  };
+  EXPECT_EQ(program.workspace_growth_reserve_bytes(),
+            peak_storage(24 * 128) + peak_storage(24 * 127) -
+                peak_storage(24 * 2));
+  options.initial_peak_buffer_bytes = options.max_peak_buffer_bytes;
+  const gaffa::CudaFfaProgram full(plan, {}, options);
+  EXPECT_EQ(full.workspace_growth_reserve_bytes(), 0U);
+}
+
+TEST(FfaCuda, ReductionNeedsNoGrowthReserveWhenEachTaskFits) {
+  if (!has_cuda_device()) GTEST_SKIP();
+  const auto plan = grouped_plan();
+  const gaffa::CudaFfaExecutionOptions options{
+      .series_tile_size = 1,
+      .initial_peak_buffer_bytes = 24 * 24,
+      .max_peak_buffer_bytes = 24 * 64,
+      .reduction = {.top_k_per_group = 1, .max_groups_per_series = 64},
+  };
+  gaffa::CudaFfaProgram program(plan, {}, options);
+  ASSERT_GT(program.execution_plan().max_detection_slots_per_series(), 24U);
+  EXPECT_EQ(program.workspace_growth_reserve_bytes(), 0U);
+  const std::vector<float> input(plan.observation.nsamples, 0.0F);
+  gaffa::CudaDeviceBuffer<float> device(input.size());
+  ASSERT_EQ(cudaMemcpy(device.data(), input.data(), device.bytes(),
+                       cudaMemcpyHostToDevice), cudaSuccess);
+  const auto result = gaffa::search_ffa_raw_batch_cuda(
+      program, {device.data(), 1, input.size(), 0}, {.snr_threshold = -1e6F});
+  EXPECT_TRUE(result.complete);
+  EXPECT_TRUE(result.warnings.empty());
+  EXPECT_FALSE(result.peaks.empty());
+  EXPECT_EQ(program.workspace_shape().detection_compact_bytes,
+            options.initial_peak_buffer_bytes);
+}
+
+TEST(FfaCuda, ReductionReserveIncludesDoublingBeyondSingleTaskSize) {
+  if (!has_cuda_device()) GTEST_SKIP();
+  auto plan = reduction_boundary_plan();
+  const auto task = plan.tasks.front();
+  plan.tasks = {task, task, task};
+  const auto layout = gaffa::make_ffa_cuda_execution_plan(plan);
+  gaffa::CudaFfaExecutionOptions options{
+      .series_tile_size = 1,
+      .initial_peak_buffer_bytes = 24 * 64,
+      .max_peak_buffer_bytes = 24 * 384,
+      .reduction = {.top_k_per_group = 1, .max_groups_per_series = 1024},
+  };
+  const gaffa::CudaFfaProgram program(plan, {}, options);
+  const auto storage = [&](std::size_t records) {
+    auto opts = options;
+    opts.initial_peak_buffer_bytes = 24 * records;
+    const auto shape = gaffa::estimate_ffa_cuda_workspace(layout, opts);
+    return shape.detection_compact_bytes + shape.reduction_bytes;
+  };
+  // A task can overflow 127 records and double the capacity to 254,
+  // even though the task itself is capped at 128 records.
+  EXPECT_EQ(program.workspace_growth_reserve_bytes(),
+            storage(254) + storage(127) - storage(64));
+}
+
+TEST(FfaCuda, GrowthAfterReprepareUsesActivePlanLimit) {
+  if (!has_cuda_device()) GTEST_SKIP();
+  const auto large = reduction_boundary_plan();
+  auto small = large;
+  small.tasks.front().rows_eval = 65;
+  gaffa::CudaFfaProgram program(large, {}, {
+      .series_tile_size = 1,
+      .initial_peak_buffer_bytes = 24 * 64,
+      .max_peak_buffer_bytes = 24 * 128,
+  });
+  program.prepare(small);
+  ASSERT_EQ(program.workspace_shape().max_detection_slots_per_series, 128U);
+  const auto reserve = program.workspace_growth_reserve_bytes();
+  ASSERT_EQ(reserve, 24U * 65);
+  const std::vector<float> input(small.observation.nsamples, 0.0F);
+  gaffa::CudaDeviceBuffer<float> device(input.size());
+  ASSERT_EQ(cudaMemcpy(device.data(), input.data(), device.bytes(),
+                       cudaMemcpyHostToDevice), cudaSuccess);
+  const auto result = gaffa::search_ffa_raw_batch_cuda(
+      program, {device.data(), 1, input.size(), 0}, {.snr_threshold = -1e6F});
+  EXPECT_EQ(result.peaks.size(), 65U);
+  EXPECT_EQ(program.workspace_shape().detection_compact_bytes, reserve);
+}
+
+TEST(FfaCuda, GrowsPeakWorkspaceWithPrestoResident) {
+  if (!has_cuda_device()) GTEST_SKIP();
+  const auto plan = reduction_boundary_plan();
+  const auto nsamples = plan.observation.nsamples;
+  std::vector<float> input(nsamples, 0.0F);
+  input[nsamples / 3] = 1.0F;
+  gaffa::CudaDeviceBuffer<float> device(nsamples);
+
+  for (const bool reduced : {false, true}) {
+    SCOPED_TRACE(reduced);
+    gaffa::CudaFfaExecutionOptions options{
+        .series_tile_size = 1,
+        .initial_peak_buffer_bytes = 24 * 8,
+        .max_peak_buffer_bytes = 24 * 128,
+    };
+    if (reduced) {
+      options.reduction = {.top_k_per_group = 1, .max_groups_per_series = 1024};
+    }
+    gaffa::CudaFfaProgram program(plan, {}, options);
+    const auto reserve = program.workspace_growth_reserve_bytes();
+    gaffa::CudaPreprocessProgram preprocess(
+        gaffa::make_presto_preprocess_plan(plan.observation.tsamp_seconds),
+        {}, {.series_tile_size = 1, .max_nsamples = nsamples,
+             .device_memory_reserve_bytes = reserve});
+    const auto initial = program.workspace_shape();
+    ASSERT_EQ(cudaMemcpy(device.data(), input.data(), device.bytes(),
+                         cudaMemcpyHostToDevice), cudaSuccess);
+    gaffa::preprocess_time_series_batch_inplace_cuda(
+        preprocess, {device.data(), 1, nsamples, 0});
+    ASSERT_NO_THROW(preprocess.synchronize());
+
+    const auto result = gaffa::search_ffa_raw_batch_cuda(
+        program, {device.data(), 1, nsamples, 0}, {.snr_threshold = -1e6F});
+    ASSERT_TRUE(result.complete);
+    EXPECT_TRUE(result.warnings.empty());
+    EXPECT_FALSE(result.peaks.empty());
+    const auto& grown = program.workspace_shape();
+    // One full task at this threshold grows directly to the capacity limit.
+    // The entire replacement payload coexists with the initial buffers.
+    ASSERT_GT(grown.detection_compact_bytes, initial.detection_compact_bytes);
+    ASSERT_EQ(grown.detection_compact_bytes, options.max_peak_buffer_bytes);
+    EXPECT_LE(grown.detection_compact_bytes + grown.reduction_bytes, reserve);
+    EXPECT_GT(preprocess.workspace_shape().presto_bytes, 0U);
+  }
 }
 
 TEST(FfaCuda, RejectsInvalidWorkspaceInputs) {

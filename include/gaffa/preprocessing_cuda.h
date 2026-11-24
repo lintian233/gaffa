@@ -18,14 +18,16 @@ struct CudaPreprocessProgramOptions {
 // Fixed workspace and stream policy for one CUDA preprocessing program.
 struct CudaPreprocessExecutionOptions {
   std::size_t series_tile_size = 16;
+  // The input length must equal this value if the plan contains PRESTO.
   std::size_t max_nsamples = 0;
   std::size_t threads_per_block = 256;
-  // 0 means unlimited. Non-zero rejects a program before CUDA allocation when
-  // its exact temporary workspace would exceed this budget.
+  // 0 means unlimited. PRESTO queries cuFFT before allocating its buffers.
   std::size_t workspace_bytes_limit = 0;
   // Non-owning. When non-null, the stream must belong to the program device
   // and must remain alive until all submitted work has been synchronized.
   cudaStream_t stream = nullptr;
+  // Free device memory to leave for other work after PRESTO preparation.
+  std::size_t device_memory_reserve_bytes = 0;
 };
 
 struct CudaPreprocessWorkspaceShape {
@@ -37,10 +39,14 @@ struct CudaPreprocessWorkspaceShape {
   std::size_t series_stats_bytes = 0;
   std::size_t status_bytes = 0;
   std::size_t total_bytes = 0;
+  std::size_t presto_bytes = 0;
+  std::size_t fft_work_bytes = 0;
 };
 
 struct CudaPreprocessProgramImpl;
 
+// Host-only estimate. PRESTO requires device-specific planning; use
+// workspace_shape() on the constructed program for that case.
 CudaPreprocessWorkspaceShape estimate_cuda_preprocess_workspace(
     const PreprocessPlan& plan,
     const CudaPreprocessExecutionOptions& options = {});

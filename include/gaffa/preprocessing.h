@@ -22,12 +22,18 @@ struct DetrendRunningMedianOptions {
 enum class PreprocessStepKind {
   DetrendRunningMedian,
   Normalise,
+  WhitenPresto,
+};
+
+struct PrestoWhitenOptions {
+  double tsamp = 0.0;
 };
 
 struct PreprocessStep {
   PreprocessStepKind kind = PreprocessStepKind::Normalise;
   DetrendRunningMedianOptions detrend_running_median{};
   NormaliseOptions normalise{};
+  PrestoWhitenOptions presto{};
 };
 
 struct PreprocessPlan {
@@ -48,6 +54,9 @@ DetrendRunningMedianOptions running_median_window_seconds(
 PreprocessPlan make_riptide_preprocess_plan(
     double tsamp,
     const RiptidePreprocessOptions& options = {});
+
+// PRESTO red-noise whitening followed by standard normalisation. CUDA only.
+PreprocessPlan make_presto_preprocess_plan(double tsamp);
 
 // Applies every step in plan to one host time series. input and output must
 // have equal non-zero length. Exact aliasing is allowed; partial overlap is

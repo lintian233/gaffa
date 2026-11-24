@@ -212,6 +212,9 @@ class CudaFfaProgram {
   [[nodiscard]] std::size_t tile_capacity() const;
   [[nodiscard]] cudaStream_t stream() const;
   [[nodiscard]] const CudaFfaWorkspaceShape& workspace_shape() const;
+  // Conservative extra device bytes above the currently allocated workspace
+  // for peak/reduction growth, including overlapping old and new buffers.
+  [[nodiscard]] std::size_t workspace_growth_reserve_bytes() const;
   [[nodiscard]] std::size_t device_metadata_bytes() const;
 
  private:

@@ -71,7 +71,7 @@ std::size_t floor_power_of_two(std::size_t value) {
   return result;
 }
 
-gaffa::PreprocessPlan make_preprocess_plan(const std::string& name,
+gaffa::PreprocessPlan make_preprocess_plan(std::string_view name,
                                            double tsamp,
                                            double median_seconds) {
   if (name == "none") {
@@ -84,6 +84,7 @@ gaffa::PreprocessPlan make_preprocess_plan(const std::string& name,
         }},
     };
   }
+  if (name == "presto") return gaffa::make_presto_preprocess_plan(tsamp);
   return gaffa::make_riptide_preprocess_plan(
       tsamp,
       gaffa::RiptidePreprocessOptions{
@@ -192,12 +193,38 @@ struct CudaWorker::Impl {
     }
   }
 
+  void allocate_raw_input() {
+    const std::size_t capacity = checked_multiply(
+        tile_capacity, source_nsamples, "CUDA worker raw buffer size overflow");
+    if (raw_input.size() != capacity) {
+      raw_input = gaffa::CudaDeviceBuffer<std::uint32_t>(capacity);
+    }
+  }
+
+  void prepare_preprocessing(std::string_view name, double tsamp,
+                             double median_seconds, std::size_t limit = 0,
+                             std::size_t reserve = 0) {
+    auto plan = make_preprocess_plan(name, tsamp, median_seconds);
+    if (plan.steps.empty()) return;
+    preprocess = std::make_unique<gaffa::CudaPreprocessProgram>(
+        std::move(plan),
+        gaffa::CudaPreprocessProgramOptions{.device_id = device_id},
+        gaffa::CudaPreprocessExecutionOptions{
+            .series_tile_size = tile_capacity,
+            .max_nsamples = source_nsamples,
+            .workspace_bytes_limit = limit,
+            .stream = stream->stream,
+            .device_memory_reserve_bytes = reserve,
+        });
+  }
+
   void prepare_common(const SearchRangeConfig& search,
                       std::size_t source_length, double tsamp,
                       float threshold, std::size_t peak_limit,
-                      const std::string& preprocess_name,
+                      std::string_view preprocess_name,
                       double median_seconds) {
     release_programs();
+    check_cuda(cudaSetDevice(device_id), "cudaSetDevice worker prepare");
     source_nsamples = source_length;
     window_mode = search.window_mode;
     if (search.backend == Backend::LokiCuda) {
@@ -213,17 +240,8 @@ struct CudaWorker::Impl {
     max_peaks = peak_limit;
     reduction = {};
 
-    const gaffa::PreprocessPlan preprocess_plan = make_preprocess_plan(
-        preprocess_name, tsamp, median_seconds);
-    if (!preprocess_plan.steps.empty()) {
-      preprocess = std::make_unique<gaffa::CudaPreprocessProgram>(
-          preprocess_plan,
-          gaffa::CudaPreprocessProgramOptions{.device_id = device_id},
-          gaffa::CudaPreprocessExecutionOptions{
-              .series_tile_size = tile_capacity,
-              .max_nsamples = source_nsamples,
-              .stream = stream->stream,
-          });
+    if (preprocess_name != "presto") {
+      prepare_preprocessing(preprocess_name, tsamp, median_seconds);
     }
     allocate_buffers();
   }
@@ -237,11 +255,7 @@ struct CudaWorker::Impl {
       throw std::invalid_argument("invalid uint32 CUDA worker tile");
     }
     check_cuda(cudaSetDevice(device_id), "cudaSetDevice worker upload");
-    const std::size_t raw_capacity = checked_multiply(
-        tile_capacity, source_nsamples, "CUDA worker raw buffer size overflow");
-    if (raw_input.size() != raw_capacity) {
-      raw_input = gaffa::CudaDeviceBuffer<std::uint32_t>(raw_capacity);
-    }
+    allocate_raw_input();
     const std::size_t bytes = tile.size() * sizeof(std::uint32_t);
     check_cuda(cudaMemcpyAsync(raw_input.data(), tile.data(), bytes,
                                cudaMemcpyHostToDevice, stream->stream),
@@ -473,10 +487,11 @@ int CudaWorker::device_id() const noexcept { return impl_->device_id; }
 void CudaWorker::prepare_native(const SearchRangeConfig& search,
                                 std::size_t source_nsamples, double tsamp,
                                 float threshold, std::size_t peak_limit,
-                                const std::string& preprocess_name,
+                                std::string_view preprocess_name,
                                 double median_seconds,
-                                std::size_t max_peak_buffer_bytes,
-                                const gaffa::PeakReductionOptions& reduction) {
+                                const NativeCudaResourceConfig& resources,
+                                const gaffa::PeakReductionOptions& reduction,
+                                bool uint32_input) {
   const auto begin = detail::DebugClock::now();
   impl_->prepare_common(search, source_nsamples, tsamp, threshold,
                         peak_limit, preprocess_name, median_seconds);
@@ -502,11 +517,35 @@ void CudaWorker::prepare_native(const SearchRangeConfig& search,
       gaffa::CudaFfaExecutionOptions{
           .series_tile_size = impl_->tile_capacity,
           .initial_peak_buffer_bytes = std::min<std::size_t>(
-              64ULL * 1024ULL * 1024ULL, max_peak_buffer_bytes),
-          .max_peak_buffer_bytes = max_peak_buffer_bytes,
+              64ULL * 1024ULL * 1024ULL, resources.max_peak_memory_bytes),
+          .max_peak_buffer_bytes = resources.max_peak_memory_bytes,
           .reduction = reduction,
           .stream = impl_->stream->stream,
       });
+  if (preprocess_name == "presto") {
+    if (uint32_input) impl_->allocate_raw_input();
+    constexpr std::size_t runtime_headroom = 256ULL * 1024 * 1024;
+    const auto growth = impl_->native->workspace_growth_reserve_bytes();
+    if (growth > std::numeric_limits<std::size_t>::max() - runtime_headroom) {
+      throw std::overflow_error("CUDA PRESTO memory reserve overflow");
+    }
+    try {
+      impl_->prepare_preprocessing(preprocess_name, tsamp, median_seconds,
+          resources.max_preprocess_memory_bytes, growth + runtime_headroom);
+    } catch (const std::runtime_error& error) {
+      throw std::runtime_error(
+          "native-cuda PRESTO prepare (device=" + std::to_string(impl_->device_id) +
+          " N=" + std::to_string(source_nsamples) +
+          " tile=" + std::to_string(impl_->tile_capacity) + "): " + error.what());
+    }
+    const auto& shape = impl_->preprocess->workspace_shape();
+    DEBUGPRINT("cuda_worker presto_prepared device=" << impl_->device_id
+                 << " n=" << source_nsamples << " fft_batch=1"
+                 << " preprocess_bytes=" << shape.total_bytes
+                 << " fft_work_bytes=" << shape.fft_work_bytes
+                 << " ffa_bytes=" << impl_->native->workspace_shape().total_bytes
+                 << " ffa_growth_reserve_bytes=" << growth);
+  }
   impl_->active_backend = Impl::ActiveBackend::Native;
   DEBUGPRINT("cuda_worker prepare device=" << impl_->device_id
                                              << " backend=native-cuda"
@@ -538,9 +577,12 @@ CudaSearchResult CudaWorker::run_native(
 void CudaWorker::prepare_loki(const SearchRangeConfig& search,
                               std::size_t source_nsamples, double tsamp,
                               float threshold, std::size_t peak_limit,
-                              const std::string& preprocess_name,
+                              std::string_view preprocess_name,
                               double median_seconds,
                               const gaffa::PeakReductionOptions& reduction) {
+  if (preprocess_name == "presto") {
+    throw std::invalid_argument("PRESTO preprocessing requires native-cuda");
+  }
   const auto begin = detail::DebugClock::now();
   impl_->prepare_common(search, source_nsamples, tsamp, threshold,
                         peak_limit, preprocess_name, median_seconds);

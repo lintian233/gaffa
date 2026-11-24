@@ -34,10 +34,11 @@ class CudaWorker {
   void prepare_native(const SearchRangeConfig& search,
                       std::size_t source_nsamples, double tsamp,
                       float snr_threshold, std::size_t max_peaks,
-                      const std::string& preprocess,
+                      std::string_view preprocess,
                       double running_median_seconds,
-                      std::size_t max_peak_buffer_bytes,
-                      const gaffa::PeakReductionOptions& reduction);
+                      const NativeCudaResourceConfig& resources,
+                      const gaffa::PeakReductionOptions& reduction,
+                      bool uint32_input);
 
   CudaSearchResult run_native(
       std::span<const std::uint32_t> tile, std::size_t nseries,
@@ -53,7 +54,7 @@ class CudaWorker {
   void prepare_loki(const SearchRangeConfig& search,
                     std::size_t source_nsamples, double tsamp,
                     float snr_threshold, std::size_t max_peaks,
-                    const std::string& preprocess,
+                    std::string_view preprocess,
                     double running_median_seconds,
                     const gaffa::PeakReductionOptions& reduction);
 

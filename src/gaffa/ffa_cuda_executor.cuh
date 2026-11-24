@@ -251,6 +251,73 @@ const CudaFfaWorkspaceShape& CudaFfaProgram::workspace_shape() const {
   return impl_->workspace->shape;
 }
 
+namespace {
+
+std::size_t peak_capacity_limit(const CudaFfaExecutionPlan& plan,
+                                const CudaFfaExecutionOptions& options) {
+  const auto plan_records = checked_multiply(
+      options.series_tile_size, plan.max_detection_slots_per_series(),
+      "CUDA FFA peak record count overflow");
+  return std::min(plan_records,
+                  options.max_peak_buffer_bytes / sizeof(FfaCudaPeak));
+}
+
+std::size_t next_peak_capacity(std::size_t current, std::size_t required,
+                               std::size_t limit) {
+  const auto doubled = checked_multiply(
+      current, 2, "CUDA FFA peak buffer capacity overflow");
+  return std::min(limit, std::max(doubled, required));
+}
+
+std::size_t peak_growth_trigger_limit(const CudaFfaExecutionPlan& plan,
+                                      const CudaFfaExecutionOptions& options,
+                                      std::size_t capacity_limit) {
+  if (!options.reduction.enabled()) {
+    return capacity_limit;
+  }
+  // A reduced batch exceeds capacity only if its first task cannot fit on its
+  // own. Every additional task admitted by choose_task_batch_end fits.
+  std::size_t max_task_slots = 0;
+  for (const auto& group : plan.groups()) {
+    for (const auto& task : group.tasks) {
+      max_task_slots = std::max(max_task_slots, task.detection_slots_per_series);
+    }
+  }
+  return std::min(capacity_limit, checked_multiply(
+      options.series_tile_size, max_task_slots,
+      "CUDA FFA task peak count overflow"));
+}
+
+}  // namespace
+
+std::size_t CudaFfaProgram::workspace_growth_reserve_bytes() const {
+  const auto& plan = execution_plan();
+  const auto& options = impl_->execution_options;
+  const auto& workspace = *impl_->workspace;
+  const auto capacity_limit = peak_capacity_limit(plan, options);
+  const auto trigger_limit = peak_growth_trigger_limit(plan, options, capacity_limit);
+  if (trigger_limit <= workspace.peak_capacity_records()) {
+    return 0;
+  }
+  const CudaDeviceScope device_scope(device_id());
+  const auto storage = [&](std::size_t records) {
+    return checked_add(
+        checked_multiply(records, sizeof(FfaCudaPeak),
+                         "CUDA FFA peak growth byte size overflow"),
+        estimate_ffa_cuda_reduction_bytes(plan, options, records),
+        "CUDA FFA peak growth byte size overflow");
+  };
+  // A growth needs room for both allocations. Doubling can make the new
+  // buffer larger than the largest batch that is able to trigger growth.
+  const auto max_old = trigger_limit - 1;
+  const auto max_new = next_peak_capacity(max_old, trigger_limit, capacity_limit);
+  const auto current = checked_add(workspace.shape.detection_compact_bytes,
+                                   workspace.shape.reduction_bytes,
+                                   "CUDA FFA peak growth byte size overflow");
+  return checked_add(storage(max_new), std::max(current, storage(max_old)),
+                     "CUDA FFA peak growth byte size overflow") - current;
+}
+
 std::size_t CudaFfaProgram::device_metadata_bytes() const {
   (void)execution_plan();
   return checked_add(
@@ -898,15 +965,8 @@ class CudaFfaTileRunner {
 
   void grow_peak_buffer(std::size_t group_index, std::size_t required_records) {
     const auto& options = program_.impl_->execution_options;
-    // Detection appends results from every task in a prepare group to the
-    // same compact buffer. The plan-wide maximum is a safe capacity for any
-    // group and must not be reduced to one task's slot count.
-    const std::size_t plan_records = checked_multiply(
-        workspace_.shape.series_tile_size,
-        workspace_.shape.max_detection_slots_per_series,
-        "CUDA FFA peak record count overflow");
-    const std::size_t max_records = std::min(
-        plan_records, options.max_peak_buffer_bytes / sizeof(FfaCudaPeak));
+    const auto& plan = program_.execution_plan();
+    const auto max_records = peak_capacity_limit(plan, options);
     const std::size_t current_records = workspace_.peak_capacity_records();
     if (required_records > max_records) {
       throw CudaFfaCapacityError(
@@ -920,10 +980,8 @@ class CudaFfaTileRunner {
           " max_peak_buffer_bytes=" +
           std::to_string(options.max_peak_buffer_bytes));
     }
-    const std::size_t doubled_records = checked_multiply(
-        current_records, 2, "CUDA FFA peak buffer capacity overflow");
     const std::size_t next_records =
-        std::min(max_records, std::max(doubled_records, required_records));
+        next_peak_capacity(current_records, required_records, max_records);
     if (next_records <= current_records) {
       throw CudaFfaCapacityError(
           "CUDA FFA peak buffer growth made no progress");
@@ -934,15 +992,14 @@ class CudaFfaTileRunner {
     CudaFfaWorkspaceShape next_shape = workspace_.shape;
     next_shape.detection_compact_bytes = next_bytes;
     next_shape.reduction_bytes = estimate_ffa_cuda_reduction_bytes(
-        program_.execution_plan(), options, next_records);
+        plan, options, next_records);
     if (options.workspace_bytes_limit != 0 &&
         workspace_total_bytes(next_shape) > options.workspace_bytes_limit) {
       throw CudaFfaCapacityError(
           "CUDA FFA compact peak buffer growth exceeds workspace_bytes_limit");
     }
     workspace_.resize_peak_buffer(
-        next_records, program_.execution_plan(), program_.impl_->execution_options,
-        program_.device_id());
+        next_records, plan, options, program_.device_id());
   }
 
   void enqueue_task_detection(std::size_t group_index,

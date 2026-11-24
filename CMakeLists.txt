@@ -136,7 +136,11 @@ set_target_properties(gaffa_cuda_memory PROPERTIES
 )
 
 add_library(gaffa_core_objects OBJECT ${GAFFA_CORE_SOURCES})
-target_link_libraries(gaffa_core_objects PUBLIC gaffa_cuda_memory CUDA::cudart CUDA::cuda_driver)
+target_link_libraries(gaffa_core_objects PUBLIC
+  gaffa_cuda_memory CUDA::cudart CUDA::cuda_driver CUDA::cufft
+)
+set_source_files_properties(src/gaffa/presto_cuda.cu PROPERTIES
+  COMPILE_OPTIONS "--fmad=false")
 if(OpenMP_CXX_FOUND)
   target_link_libraries(gaffa_core_objects PUBLIC OpenMP::OpenMP_CXX)
 endif()
@@ -152,6 +156,7 @@ target_link_libraries(gaffa_core PUBLIC
   gaffa_cuda_memory
   CUDA::cudart
   CUDA::cuda_driver
+  CUDA::cufft
 )
 if(OpenMP_CXX_FOUND)
   target_link_libraries(gaffa_core PUBLIC OpenMP::OpenMP_CXX)

@@ -311,12 +311,27 @@ void validate_config_impl(const Config& config) {
     throw std::invalid_argument("--overwrite requires --cand");
   }
   if (config.preprocess != "none" && config.preprocess != "normalise" &&
-      config.preprocess != "riptide") {
+      config.preprocess != "riptide" && config.preprocess != "presto" &&
+      config.preprocess != "auto") {
     throw std::invalid_argument(
-        "--preprocess must be none, normalise, or riptide");
+        "--preprocess must be auto, none, normalise, riptide, or presto");
   }
-  if (!(config.running_median_seconds > 0.0) ||
-      !std::isfinite(config.running_median_seconds)) {
+  if (config.preprocess == "presto") {
+    if (!std::all_of(config.search_ranges.begin(), config.search_ranges.end(),
+                     [](const auto& search) { return search.backend == Backend::NativeCuda; })) {
+      throw std::invalid_argument("PRESTO preprocessing requires all search ranges to use native-cuda");
+    }
+    if (config.running_median_seconds) {
+      throw std::invalid_argument("running median seconds cannot be used with PRESTO preprocessing");
+    }
+  }
+  if (config.resources.native_cuda.max_preprocess_memory_bytes != 0 &&
+      effective_preprocess(config) != "presto") {
+    throw std::invalid_argument("max_preprocess_memory requires PRESTO preprocessing");
+  }
+  if (config.running_median_seconds &&
+      (!(*config.running_median_seconds > 0.0) ||
+       !std::isfinite(*config.running_median_seconds))) {
     throw std::invalid_argument(
         "running median seconds must be finite and > 0");
   }
@@ -405,6 +420,16 @@ void validate_config(const Config& config) {
   validate_config_impl(config);
 }
 
+std::string_view effective_preprocess(const Config& config) {
+  if (config.preprocess != "auto") return config.preprocess;
+  if (!config.running_median_seconds && !config.search_ranges.empty() &&
+      std::all_of(config.search_ranges.begin(), config.search_ranges.end(),
+                  [](const auto& search) { return search.backend == Backend::NativeCuda; })) {
+    return "presto";
+  }
+  return "riptide";
+}
+
 void print_usage(const char* program) {
   std::cerr
       << "Usage:\n  " << program
@@ -432,8 +457,9 @@ void print_usage(const char* program) {
       << "  --native-devices IDS      Comma-separated Native CUDA devices\n"
       << "  --loki-devices IDS        Comma-separated Loki CUDA devices\n"
       << "  --dm-tile-size N          DM rows per GPU work item\n"
-      << "  --preprocess VALUE        none, normalise, or riptide\n"
-      << "  --median-seconds VALUE    Running median width\n"
+      << "  --preprocess VALUE        auto, none, normalise, riptide, or presto\n"
+      << "                            auto: PRESTO for native-cuda-only searches unless a median width is given\n"
+      << "  --median-seconds VALUE    Riptide running median width\n"
       << "  --subband-channels N      Subband channel count\n"
       << "  --ndm-per-nominal N       DM trials per nominal subband\n"
       << "  --snr-threshold VALUE     Detection raw peak threshold\n"

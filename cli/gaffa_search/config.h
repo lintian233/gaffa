@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace gaffa_search {
@@ -63,6 +64,8 @@ struct NativeCudaResourceConfig {
   // Maximum device memory reserved for compact Native CUDA FFA peaks.
   std::size_t max_peak_memory_bytes =
       kDefaultNativeCudaMaxPeakMemoryBytes;
+  // Zero leaves the PRESTO workspace bounded only by free device memory.
+  std::size_t max_preprocess_memory_bytes = 0;
 };
 
 struct ResourceConfig {
@@ -95,8 +98,9 @@ struct Config {
   std::vector<int> loki_cuda_devices;
 
   std::size_t dm_tile_size = 16;
-  std::string preprocess = "riptide";
-  double running_median_seconds = 5.0;
+  std::string preprocess = "auto";
+  // Preserve whether a Riptide-only parameter was explicitly requested.
+  std::optional<double> running_median_seconds;
   std::size_t subband_channels = 32;
   std::size_t ndm_per_nominal = 32;
 
@@ -108,11 +112,16 @@ struct Config {
   // directory for directory input. The CLI writes both .cand and .out.
   std::optional<std::filesystem::path> candidate_output;
   bool overwrite_output = false;
+
+  [[nodiscard]] double median_seconds() const noexcept {
+    return running_median_seconds.value_or(5.0);
+  }
 };
 
 Config parse_arguments(int argc, char** argv);
 void print_usage(const char* program);
 void validate_config(const Config& config);
+std::string_view effective_preprocess(const Config& config);
 
 const char* backend_name(Backend backend) noexcept;
 const char* window_mode_name(WindowMode mode) noexcept;

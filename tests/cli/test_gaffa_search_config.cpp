@@ -68,6 +68,56 @@ TEST(GaffaSearchConfig, ParsesMultipleDmAndSearchRanges) {
   ASSERT_EQ(config.native_cuda_devices.size(), 2U);
   EXPECT_EQ(config.native_cuda_devices[0], 0);
   EXPECT_EQ(config.native_cuda_devices[1], 1);
+  EXPECT_EQ(gaffa_search::effective_preprocess(config), "riptide");
+}
+
+TEST(GaffaSearchConfig, ResolvesPrestoDefaultOnlyForNativeCuda) {
+  std::vector<std::string> args{
+      "gaffa_search", "--input", "observation.fil", "--dm-range", "0:1:4",
+      "--search", "native-cuda:0.018:1:180:256", "--native-devices", "0"};
+  EXPECT_EQ(gaffa_search::effective_preprocess(parse(args)), "presto");
+  args.insert(args.end(), {"--preprocess", "riptide"});
+  EXPECT_EQ(gaffa_search::effective_preprocess(parse(args)), "riptide");
+  args.back() = "presto";
+  EXPECT_EQ(gaffa_search::effective_preprocess(parse(args)), "presto");
+  args.insert(args.end(), {"--search", "native-cpu:0.018:1:180:256"});
+  EXPECT_THROW(parse(args), std::invalid_argument);
+}
+
+TEST(GaffaSearchConfig, ExplicitMedianWidthKeepsRiptideForNativeCuda) {
+  std::vector<std::string> args{
+      "gaffa_search", "--input", "observation.fil", "--dm-range", "0:1:4",
+      "--search", "native-cuda:0.018:1:180:256", "--native-devices", "0",
+      "--median-seconds", "5",
+  };
+  const auto config = parse(args);
+  EXPECT_EQ(gaffa_search::effective_preprocess(config), "riptide");
+  EXPECT_DOUBLE_EQ(config.median_seconds(), 5.0);
+  args.insert(args.end(), {"--preprocess", "presto"});
+  EXPECT_THROW(parse(args), std::invalid_argument);
+}
+
+TEST(GaffaSearchConfig, YamlMedianWidthKeepsRiptideForNativeCuda) {
+  const std::string base = R"(
+version: 1
+input: {path: observation.fil}
+dm_ranges: [{low: 0.0, step: 1.0, count: 2}]
+search:
+  devices: {native_cuda: [0]}
+  ranges:
+    - backend: native-cuda
+      period: {min: 0.1, max: 1.0}
+      bins: {min: 16, max: 32}
+)";
+  const TemporaryYaml median(base + "preprocess: {running_median_seconds: 3}\n");
+  const auto config = parse({"gaffa_search", "--config", median.path().string()});
+  EXPECT_EQ(gaffa_search::effective_preprocess(config), "riptide");
+  EXPECT_DOUBLE_EQ(config.median_seconds(), 3.0);
+
+  const TemporaryYaml conflict(base +
+      "preprocess: {kind: presto, running_median_seconds: 3}\n");
+  EXPECT_THROW(parse({"gaffa_search", "--config", conflict.path().string()}),
+               std::invalid_argument);
 }
 
 TEST(GaffaSearchConfig, ParsesPeakReductionOverrides) {
@@ -533,6 +583,26 @@ search:
   const auto config = parse({"gaffa_search", "--config", yaml.path().string()});
   EXPECT_EQ(config.resources.native_cuda.max_peak_memory_bytes,
             256ULL * 1024ULL * 1024ULL);
+}
+
+TEST(GaffaSearchConfig, ParsesPrestoWorkspaceLimitFromYaml) {
+  TemporaryYaml yaml(R"(
+version: 1
+input: {path: observation.fil}
+dm_ranges: [{low: 0.0, step: 1.0, count: 2}]
+preprocess: {kind: presto}
+resources:
+  native_cuda: {max_preprocess_memory: 256MiB}
+search:
+  devices: {native_cuda: [0]}
+  ranges:
+    - backend: native-cuda
+      period: {min: 0.1, max: 1.0}
+      bins: {min: 16, max: 32}
+)");
+  const auto config = parse({"gaffa_search", "--config", yaml.path().string()});
+  EXPECT_EQ(gaffa_search::effective_preprocess(config), "presto");
+  EXPECT_EQ(config.resources.native_cuda.max_preprocess_memory_bytes, 256ULL << 20);
 }
 
 TEST(GaffaSearchConfig, RejectsInvalidNativeCudaPeakMemory) {

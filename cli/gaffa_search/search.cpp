@@ -126,20 +126,24 @@ gaffa::CudaDedispersionOptions make_cuda_options(const Config& config) {
 
 gaffa::PreprocessPlan make_preprocess_plan(const Config& config,
                                            double tsamp) {
-  if (config.preprocess == "none") {
+  const auto preprocess = effective_preprocess(config);
+  if (preprocess == "none") {
     return {};
   }
-  if (config.preprocess == "normalise") {
+  if (preprocess == "normalise") {
     return gaffa::PreprocessPlan{
         .steps = {gaffa::PreprocessStep{
             .kind = gaffa::PreprocessStepKind::Normalise,
         }},
     };
   }
+  if (preprocess == "presto") {
+    throw std::invalid_argument("PRESTO preprocessing requires native-cuda");
+  }
   return gaffa::make_riptide_preprocess_plan(
       tsamp,
       gaffa::RiptidePreprocessOptions{
-          .running_median_width_seconds = config.running_median_seconds,
+          .running_median_width_seconds = config.median_seconds(),
           .normalise = true,
       });
 }
@@ -349,17 +353,17 @@ CudaSearchResult run_cuda_phase(
       workers.back()->prepare_native(
           search, dedispersed.shape.nsamples, tsamp,
           config.candidate.detection.snr_threshold,
-          config.candidate.detection.max_peaks_per_dm, config.preprocess,
-          config.running_median_seconds,
-          config.resources.native_cuda.max_peak_memory_bytes,
-          search.reduction);
+          config.candidate.detection.max_peaks_per_dm, effective_preprocess(config),
+          config.median_seconds(),
+          config.resources.native_cuda,
+          search.reduction, std::is_same_v<ValueT, std::uint32_t>);
     } else {
 #ifdef GAFFA_SEARCH_ENABLE_LOKI
       workers.back()->prepare_loki(
           search, dedispersed.shape.nsamples, tsamp,
           config.candidate.detection.snr_threshold,
-          config.candidate.detection.max_peaks_per_dm, config.preprocess,
-          config.running_median_seconds,
+          config.candidate.detection.max_peaks_per_dm, effective_preprocess(config),
+          config.median_seconds(),
           search.reduction);
 #else
       throw std::runtime_error(

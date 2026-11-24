@@ -1,6 +1,7 @@
 #include "gaffa/preprocessing_cuda.h"
 
 #include "gaffa/cuda_memory.h"
+#include "presto_cuda.h"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -26,11 +28,7 @@ constexpr std::size_t kStatsItemsPerBlock =
     kThreadsPerBlock * kStatsItemsPerThread;
 constexpr std::size_t kMedianOutputsPerBlock = 16;
 
-enum class CudaPreprocessStatus : int {
-  Ok = 0,
-  NonFiniteInput = 1,
-  ConstantInput = 2,
-};
+using CudaPreprocessStatus = detail::PreprocessStatus;
 
 struct CudaPartialStats {
   double sum = 0.0;
@@ -170,6 +168,7 @@ struct CudaPreprocessBuild {
   std::size_t baseline_count = 0;
   std::size_t partial_count = 0;
   std::size_t series_stats_count = 0;
+  std::optional<double> presto_tsamp;
 };
 
 CudaPreprocessBuild compile_preprocess_layout(
@@ -208,6 +207,14 @@ CudaPreprocessBuild compile_preprocess_layout(
       }
       case PreprocessStepKind::Normalise:
         has_normalise = true;
+        break;
+      case PreprocessStepKind::WhitenPresto:
+        if (build.presto_tsamp || !std::isfinite(step.presto.tsamp) ||
+            !(step.presto.tsamp > 0)) {
+          throw std::invalid_argument(
+              "CUDA preprocessing requires one PRESTO step with a positive finite tsamp");
+        }
+        build.presto_tsamp = step.presto.tsamp;
         break;
     }
     build.steps.push_back(layout);
@@ -570,6 +577,7 @@ struct CudaPreprocessProgramImpl {
   CudaDeviceBuffer<CudaPartialStats> partial_stats;
   CudaDeviceBuffer<CudaSeriesStats> series_stats;
   CudaDeviceBuffer<int> status;
+  std::unique_ptr<detail::PrestoCuda> presto;
   enum class RunState {
     Idle,
     Pending,
@@ -606,6 +614,15 @@ void validate_batch(const CudaPreprocessProgram& program,
 void validate_plan_for_batch(
     const CudaPreprocessProgramImpl& impl,
     MutableCudaTimeSeriesBatchView batch) {
+  if (impl.presto) {
+    if (batch.nsamples != impl.execution_options.max_nsamples) {
+      throw std::invalid_argument("CUDA PRESTO requires the exact planned sample count");
+    }
+    if (batch.nsamples % 2 == 0 &&
+        reinterpret_cast<std::uintptr_t>(batch.data) % (2 * sizeof(float)) != 0) {
+      throw std::invalid_argument("CUDA PRESTO requires 8-byte aligned even-length rows");
+    }
+  }
   for (const CudaPreprocessStepLayout& step : impl.steps) {
     if (step.kind != PreprocessStepKind::DetrendRunningMedian) {
       continue;
@@ -715,7 +732,11 @@ void run_normalise(CudaPreprocessProgramImpl& impl,
 CudaPreprocessWorkspaceShape estimate_cuda_preprocess_workspace(
     const PreprocessPlan& plan,
     const CudaPreprocessExecutionOptions& options) {
-  return compile_preprocess_layout(plan, options).workspace_shape;
+  const auto build = compile_preprocess_layout(plan, options);
+  if (build.presto_tsamp) {
+    throw std::invalid_argument("CUDA PRESTO workspace requires a device-specific FFT plan");
+  }
+  return build.workspace_shape;
 }
 
 CudaPreprocessProgram::CudaPreprocessProgram(
@@ -731,6 +752,29 @@ CudaPreprocessProgram::CudaPreprocessProgram(
   check_cuda(cudaSetDevice(program_options.device_id), "cudaSetDevice");
   validate_stream_for_current_device(execution_options.stream);
   impl_->device_id = program_options.device_id;
+  if (build.presto_tsamp) {
+    impl_->presto = std::make_unique<detail::PrestoCuda>(
+        execution_options.max_nsamples, *build.presto_tsamp,
+        impl_->device_id, execution_options.stream);
+    auto& shape = impl_->workspace_shape;
+    shape.presto_bytes = impl_->presto->bytes();
+    shape.fft_work_bytes = impl_->presto->fft_work_bytes();
+    shape.total_bytes = checked_add(shape.total_bytes, shape.presto_bytes,
+                                   "CUDA PRESTO workspace byte size overflow");
+    std::size_t free_bytes = 0, total_bytes = 0;
+    check_cuda(cudaMemGetInfo(&free_bytes, &total_bytes), "CUDA PRESTO memory info");
+    const auto reserve = execution_options.device_memory_reserve_bytes;
+    const auto available = free_bytes > reserve ? free_bytes - reserve : 0;
+    const auto cap = execution_options.workspace_bytes_limit;
+    if (shape.total_bytes > available || (cap != 0 && shape.total_bytes > cap)) {
+      throw std::runtime_error(
+          "CUDA PRESTO memory budget exceeded: required=" +
+          std::to_string(shape.total_bytes) + " free=" + std::to_string(free_bytes) +
+          " reserve=" + std::to_string(reserve) + " workspace_bytes_limit=" +
+          std::to_string(cap));
+    }
+    impl_->presto->allocate();
+  }
   impl_->scrunched = CudaDeviceBuffer<float>(build.scrunched_count);
   impl_->baseline = CudaDeviceBuffer<float>(build.baseline_count);
   impl_->partial_stats = CudaDeviceBuffer<CudaPartialStats>(build.partial_count);
@@ -802,6 +846,7 @@ void CudaPreprocessProgram::synchronize() {
     check_cuda(cudaSetDevice(impl_->device_id), "cudaSetDevice");
     check_cuda(cudaStreamSynchronize(impl_->execution_options.stream),
                "CUDA preprocessing synchronize");
+    if (impl_->presto) impl_->presto->mark_synchronized();
     check_cuda(cudaMemcpy(&status, impl_->status.data(), sizeof(status),
                           cudaMemcpyDeviceToHost),
                "CUDA preprocessing status D2H");
@@ -819,6 +864,8 @@ void CudaPreprocessProgram::synchronize() {
     case CudaPreprocessStatus::ConstantInput:
       throw std::invalid_argument(
           "CUDA normalise input standard deviation must be finite and > 0");
+    case CudaPreprocessStatus::InvalidPrestoPower:
+      throw std::invalid_argument("CUDA PRESTO encountered invalid spectral power");
   }
   throw std::logic_error("CUDA preprocessing status is invalid");
 }
@@ -861,6 +908,12 @@ void preprocess_time_series_batch_inplace_cuda(
           break;
         case PreprocessStepKind::Normalise:
           run_normalise(impl, batch, step.normalise);
+          break;
+        case PreprocessStepKind::WhitenPresto:
+          for (std::size_t row = 0; row < batch.nseries; ++row) {
+            impl.presto->enqueue(batch.data + row * batch.nsamples,
+                                 impl.status.data());
+          }
           break;
       }
     }
