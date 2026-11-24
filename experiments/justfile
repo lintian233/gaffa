@@ -1,7 +1,7 @@
 set shell := ["bash", "-cu"]
 set working-directory := ".."
 
-build_dir := "build/experiments"
+build_dir := env_var_or_default("GAFFA_EXPERIMENT_BUILD_DIR", "build/experiments")
 bin := build_dir / "bin"
 dev_env := "source env/dev.sh &&"
 
@@ -121,3 +121,7 @@ generate-pulse-oracle output previous device="0": configure
 
 report-pulse-oracle output *args:
     {{ dev_env }} python {{ pulse_suite }}/summarize_oracle_suite.py "{{ output }}" {{ args }}
+
+run-coherent-pilot suite output julia project depot *args: configure
+    {{ dev_env }} cmake --build "{{ build_dir }}" --target gaffa_pulse_suite_benchmark
+    {{ dev_env }} python {{ pulse_suite }}/coherent_pilot.py "{{ suite }}" "{{ output }}" --benchmark "{{ bin }}/gaffa_pulse_suite_benchmark" --julia "{{ julia }}" --project "{{ project }}" --depot "{{ depot }}" {{ args }}

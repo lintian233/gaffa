@@ -210,6 +210,11 @@ class Search {
 
   float* device_data() noexcept { return device_.data(); }
 
+  void download(std::span<float> output) const {
+    if (output.size() != device_.size()) throw std::invalid_argument("pulse suite output length mismatch");
+    check(cudaMemcpy(output.data(), device_.data(), output.size_bytes(), cudaMemcpyDeviceToHost));
+  }
+
   YAML::Node run_uploaded(const YAML::Node& c, float floor, std::size_t tail,
                           Clock::time_point start = Clock::now()) {
     std::vector<suite::Peak> raw;
@@ -319,6 +324,8 @@ struct Args {
   std::size_t shards = 1;
   fs::path output;
   fs::path probes;
+  fs::path prepared_output;
+  fs::path coherent_peaks;
   std::string profile_method;
   std::set<std::string> case_ids;
 };
@@ -334,14 +341,16 @@ std::size_t shard_number(std::string_view text) {
 
 Args arguments(int argc, char** argv) {
   if (argc < 5) throw std::invalid_argument(
-      "usage: gaffa_pulse_suite_benchmark DIRECTORY generate|run|oracle|profile|walk-probe|detect-probe TIER DEVICE [--limit N]"
+      "usage: gaffa_pulse_suite_benchmark DIRECTORY generate|run|oracle|profile|walk-probe|detect-probe|score-coherent TIER DEVICE [--limit N]"
       " [--resume | --replace] [--shard INDEX COUNT] [--output PATH] [--case ID ...]"
-      " [--method riptide|presto|presto-gpu|walk-fit|walk-innov] [--probes PATH]");
+      " [--method riptide|presto|presto-gpu|walk-fit|walk-innov] [--probes PATH]"
+      " [--export-prepared PATH] [--coherent-peaks PATH]");
   Args args{argv[1], argv[2], std::stoi(argv[3]), std::stoi(argv[4])};
   const bool profile = args.command == "profile";
   const bool probe = args.command == "walk-probe";
   const bool detect = args.command == "detect-probe";
-  if ((!profile && !probe && !detect && args.command != "generate" &&
+  const bool coherent = args.command == "score-coherent";
+  if ((!profile && !probe && !detect && !coherent && args.command != "generate" &&
        args.command != "run" && args.command != "oracle") ||
       (args.tier != 10 && args.tier != 30 && args.tier != 100 && args.tier != 200)) {
     throw std::invalid_argument("invalid command or tier");
@@ -351,12 +360,16 @@ Args arguments(int argc, char** argv) {
     if (option == "--resume") args.resume = true;
     else if (option == "--replace") args.replace = true;
     else if (option == "--limit" && i + 1 < argc) args.limit = std::stoull(argv[++i]);
-    else if (option == "--output" && i + 1 < argc && (args.command == "oracle" || profile || probe || detect) &&
+    else if (option == "--output" && i + 1 < argc && (args.command == "oracle" || profile || probe || detect || coherent) &&
              args.output.empty()) args.output = argv[++i];
     else if (option == "--probes" && i + 1 < argc && (probe || detect) && args.probes.empty()) args.probes = argv[++i];
+    else if (option == "--export-prepared" && i + 1 < argc && profile &&
+             args.prepared_output.empty()) args.prepared_output = argv[++i];
+    else if (option == "--coherent-peaks" && i + 1 < argc && coherent &&
+             args.coherent_peaks.empty()) args.coherent_peaks = argv[++i];
     else if (option == "--method" && i + 1 < argc && (profile || detect) && args.profile_method.empty()) {
       args.profile_method = argv[++i];
-    } else if (option == "--case" && i + 1 < argc && (args.command == "run" || profile)) {
+    } else if (option == "--case" && i + 1 < argc && (args.command == "run" || profile || coherent)) {
       if (!args.case_ids.emplace(argv[++i]).second) throw std::invalid_argument("duplicate --case");
     } else if (option == "--shard" && i + 2 < argc && args.shards == 1) {
       args.shard = shard_number(argv[++i]);
@@ -388,6 +401,14 @@ Args arguments(int argc, char** argv) {
   if (detect && (args.output.empty() || args.probes.empty() || args.resume || args.replace || args.limit ||
                  args.shards != 1 || (args.profile_method != "presto" && args.profile_method != "walk-innov"))) {
     throw std::invalid_argument("detect-probe needs --probes, --output and --method presto|walk-innov");
+  }
+  if (!args.prepared_output.empty() && (args.profile_method != "presto-gpu" ||
+      args.case_ids.empty() || args.resume || args.replace)) {
+    throw std::invalid_argument("--export-prepared requires a fresh presto-gpu profile with explicit cases");
+  }
+  if (coherent && (args.output.empty() || args.coherent_peaks.empty() ||
+      args.case_ids.empty() || args.resume || args.replace)) {
+    throw std::invalid_argument("score-coherent requires --output, --coherent-peaks and explicit cases");
   }
   return args;
 }
@@ -598,6 +619,13 @@ void profile(const Args& args, const std::vector<YAML::Node>& cases,
       fs::weakly_canonical(args.directory) == fs::weakly_canonical(args.output)) {
     throw std::invalid_argument("profile requires the v4 suite and a separate output directory");
   }
+  if (!args.prepared_output.empty()) {
+    const auto relative = fs::weakly_canonical(args.prepared_output)
+        .lexically_relative(fs::weakly_canonical(args.directory));
+    if (relative.empty() || *relative.begin() != "..") {
+      throw std::invalid_argument("prepared output must be outside the input suite");
+    }
+  }
   constexpr std::size_t block_samples = 8192;
   const bool presto = args.profile_method == "presto";
   const bool presto_gpu = args.profile_method == "presto-gpu";
@@ -684,6 +712,15 @@ void profile(const Args& args, const std::vector<YAML::Node>& cases,
       auto output = presto_gpu ? search->run_uploaded(c, floor, tail) : search->run(series, c, floor, tail);
       const auto cpu_peak = std::max({before.peak, prep_memory.peak, suite::host_memory().peak});
       const auto gpu_peak = device_memory.peak();
+      if (!args.prepared_output.empty()) {
+        const auto target = args.prepared_output / (id + ".f32");
+        if (fs::exists(target)) throw std::runtime_error("prepared output already exists");
+        const auto export_start = Clock::now();
+        search->download(input);
+        save_input(target, input);
+        output["prepared_fnv64"] = "fnv64-" + hash_bytes(input.data(), input.size() * sizeof(float));
+        output["export_seconds"] = seconds(export_start);
+      }
       output["preprocess_seconds"] = prep_seconds;
       output["read_seconds"] = read_seconds;
       output["plan_build_seconds"] = build_seconds;
@@ -726,11 +763,62 @@ void profile(const Args& args, const std::vector<YAML::Node>& cases,
                           "-of-" + std::to_string(args.shards) + ".yaml"), status);
 }
 
+void score_coherent(const Args& args, const std::vector<YAML::Node>& cases,
+                    const YAML::Node& plan, const std::string& token) {
+  if (plan["design"].as<std::string>("") != "oracle-stratified-v4" ||
+      fs::weakly_canonical(args.directory) == fs::weakly_canonical(args.output)) {
+    throw std::invalid_argument("score-coherent requires v4 and a separate output directory");
+  }
+  for (const auto& c : cases) {
+    const auto id = c["id"].as<std::string>();
+    const auto source = args.coherent_peaks / (id + ".tsv");
+    const auto destination = args.output / id / "coherent-fft.yaml";
+    if (fs::exists(destination)) throw std::runtime_error("coherent measurement already exists");
+    const auto generated = YAML::LoadFile((args.directory / "generated" / (id + ".yaml")).string());
+    std::ifstream input(source);
+    std::string case_id, manifest, original_hash, prepared_hash;
+    double fft_seconds = 0, search_seconds = 0;
+    float floor = 0;
+    if (!(input >> case_id >> manifest >> original_hash >> prepared_hash >> floor >> fft_seconds >> search_seconds) ||
+        case_id != id || manifest != token || generated["manifest_token"].as<std::string>() != token ||
+        original_hash != generated["input_fnv64"].as<std::string>() ||
+        prepared_hash.size() != 22 || !prepared_hash.starts_with("fnv64-") ||
+        prepared_hash.find_first_not_of("0123456789abcdef", 6) != std::string::npos ||
+        !std::isfinite(floor) || floor <= 0 || floor > plan["detection_floor"].as<float>() ||
+        !std::isfinite(fft_seconds) || fft_seconds <= 0 ||
+        !std::isfinite(search_seconds) || search_seconds <= 0) {
+      throw std::runtime_error("invalid coherent search record: " + source.string());
+    }
+    const auto low = 1 / c["period_max"].as<double>();
+    const auto high = 1 / c["period_min"].as<double>();
+    std::vector<suite::Peak> raw;
+    while (input >> std::ws && input.peek() != std::char_traits<char>::eof()) {
+      suite::Peak peak;
+      if (!(input >> peak.frequency >> peak.snr) || !std::isfinite(peak.frequency) ||
+          peak.frequency < low || peak.frequency > high ||
+          !std::isfinite(peak.snr) || peak.snr < floor) {
+        throw std::runtime_error("invalid coherent peak: " + source.string());
+      }
+      raw.push_back(peak);
+    }
+    if (input.bad()) throw std::runtime_error("failed to read coherent peaks");
+    auto result = score_peaks(std::move(raw), c, floor, plan["candidate_tail"].as<std::size_t>(),
+                              search_seconds);
+    result["fft_seconds"] = fft_seconds;
+    result["case_id"] = id;
+    result["method"] = "coherent-fft";
+    result["manifest_token"] = token;
+    result["input_fnv64"] = original_hash;
+    result["prepared_fnv64"] = prepared_hash;
+    save_yaml(destination, result);
+  }
+}
+
 void run(const Args& args) {
   if constexpr (std::endian::native != std::endian::little) {
     throw std::runtime_error("suite files require a little-endian host");
   }
-  check(cudaSetDevice(args.device));
+  if (args.command != "score-coherent") check(cudaSetDevice(args.device));
   const auto path = args.directory / "manifest.json";
   std::ifstream file(path);
   file.exceptions(std::ios::badbit);
@@ -785,6 +873,10 @@ void run(const Args& args) {
             << " expected_bytes=" << selected_bytes << " manifest=" << token << std::endl;
   if (args.command == "profile") {
     profile(args, cases, plan, token);
+    return;
+  }
+  if (args.command == "score-coherent") {
+    score_coherent(args, cases, plan, token);
     return;
   }
   if (args.command == "detect-probe") {
