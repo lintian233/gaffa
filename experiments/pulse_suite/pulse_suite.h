@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -15,6 +16,29 @@ struct Normalization {
   double energy = 0;
   double amplitude = 0;
 };
+
+// SNR of a known finite centered waveform in the suite's unit-white plus
+// power-law red noise. The real FFT is unnormalized (cuFFT convention).
+inline double oracle_snr(std::span<const std::complex<float>> spectrum,
+                         std::size_t nsamples, double tsamp,
+                         double knee_hz, double alpha) {
+  const double knee_bins = knee_hz * (nsamples * tsamp);
+  if (nsamples < 2 || spectrum.size() != nsamples / 2 + 1 ||
+      !(tsamp > 0) || !std::isfinite(tsamp) || !(knee_hz >= 0) ||
+      !std::isfinite(knee_bins) || !(alpha > 0) || !std::isfinite(alpha)) {
+    throw std::invalid_argument("invalid pulse oracle spectrum or noise model");
+  }
+  double sum = 0;
+  for (std::size_t i = 1; i < spectrum.size(); ++i) {
+    const double real = spectrum[i].real(), imag = spectrum[i].imag();
+    const double ratio = knee_bins / static_cast<double>(i);
+    const double red = alpha == 2.0 ? ratio * ratio : std::pow(ratio, alpha);
+    const double multiplicity = i == nsamples - i ? 1.0 : 2.0;
+    sum += multiplicity * (real * real + imag * imag) / (1.0 + red);
+  }
+  if (!std::isfinite(sum)) throw std::invalid_argument("nonfinite pulse oracle power");
+  return std::sqrt(sum / nsamples);
+}
 
 inline Normalization center_template(std::span<float> signal, double snr) {
   if (signal.empty() || !std::isfinite(snr) || snr <= 0) {

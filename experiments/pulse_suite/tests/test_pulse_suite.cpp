@@ -23,6 +23,24 @@ TEST(PulseSuite, RejectsUnobservableOrNonfiniteTemplates) {
   EXPECT_THROW(suite::center_template(invalid, 8), std::invalid_argument);
 }
 
+TEST(PulseSuite, OracleSnrUsesColoredNoisePowerAndIgnoresDc) {
+  std::vector<std::complex<float>> spectrum(5);
+  spectrum.front() = {100, 0};
+  spectrum[2] = {4, 3};
+  EXPECT_NEAR(suite::oracle_snr(spectrum, 8, 1, 0, 2), 2.5, 1e-12);
+  EXPECT_NEAR(suite::oracle_snr(spectrum, 8, 1, 0.25, 2), 2.5 / std::sqrt(2.0), 1e-12);
+  EXPECT_NEAR(suite::oracle_snr(spectrum, 8, 1, 0.5, 1), 2.5 / std::sqrt(3.0), 1e-12);
+}
+
+TEST(PulseSuite, OracleSnrCountsEvenAndOddSpectrumEndpoints) {
+  std::vector<std::complex<float>> spectrum(5);
+  spectrum.back() = {8, 0};
+  EXPECT_NEAR(suite::oracle_snr(spectrum, 8, 1, 0, 2), std::sqrt(8.0), 1e-12);
+  EXPECT_NEAR(suite::oracle_snr(spectrum, 9, 1, 0, 2), std::sqrt(128.0 / 9), 1e-12);
+  EXPECT_THROW(suite::oracle_snr(spectrum, 10, 1, 0, 2), std::invalid_argument);
+  EXPECT_THROW(suite::oracle_snr(spectrum, 8, 1, -1, 2), std::invalid_argument);
+}
+
 TEST(PulseSuite, IntegratesSameSignalWithoutRestoringLostModulation) {
   const std::vector<float> signal{1, -1, 1, -1, 0, 0, 0, 0};
   const auto coarse = suite::integrate(signal, 4);

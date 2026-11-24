@@ -355,6 +355,12 @@ if __name__ == "__main__":
             if args.refresh_coverage:
                 parser.error("extension coverage is written by plan-pulse-extension")
             validate_extension(plan)
+        elif plan.get("design") == "oracle-stratified-v4":
+            from oracle_suite import validate_plan as validate_oracle
+
+            if args.refresh_coverage:
+                parser.error("oracle coverage is written by plan-pulse-oracle")
+            validate_oracle(plan)
         else:
             validate_plan(plan)
             if args.refresh_coverage:

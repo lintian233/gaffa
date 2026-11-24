@@ -1,5 +1,10 @@
+#include "detection_probe.h"
+#include "presto_cuda.h"
+#include "profile_memory.h"
 #include "pulse_injection.h"
 #include "pulse_suite.h"
+#include "random_walk.h"
+#include "walk_probe.h"
 #include "whitening_pipeline.h"
 
 #include "gaffa/ffa_cuda.h"
@@ -16,7 +21,9 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <numbers>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string_view>
 
@@ -24,6 +31,7 @@ namespace {
 namespace fs = std::filesystem;
 namespace injection = gaffa_benchmark::injection;
 namespace suite = gaffa_benchmark::suite;
+namespace walk = gaffa_benchmark::random_walk;
 using namespace gaffa_benchmark::whitening_experiment;
 using Clock = std::chrono::steady_clock;
 
@@ -88,7 +96,8 @@ injection::Pulse pulse(const YAML::Node& source) {
 
 class Generator {
  public:
-  explicit Generator(injection::Band band = {}) : profile_fft_(8192), band_(band) {}
+  explicit Generator(injection::Band band = {}, bool skip_zero_harmonics = false)
+      : profile_fft_(8192), band_(band), skip_zero_harmonics_(skip_zero_harmonics) {}
 
   std::pair<std::vector<float>, YAML::Node> make(const YAML::Node& c) {
     const auto n = c["nsamples"].as<std::size_t>();
@@ -136,9 +145,17 @@ class Generator {
 
   std::vector<float> render(const YAML::Node& source, double dt, std::size_t n) {
     const auto p = pulse(source);
-    const auto harmonics = injection::profile_harmonics(p, band_, dt, 4097);
-    std::vector<std::complex<float>> spectrum(harmonics.size());
-    for (std::size_t i = 0; i < spectrum.size(); ++i) spectrum[i] = harmonics[i] * 8192.0;
+    std::size_t count = 4097;
+    if (skip_zero_harmonics_) {
+      injection::validate(p, band_, dt);
+      // Even after FFT scaling, exp(-140) is far below a float subnormal.
+      const double sigma = p.duty_fwhm / std::sqrt(8.0 * std::log(2.0));
+      count = static_cast<std::size_t>(std::min(
+          4097.0, 1.0 + std::ceil(std::sqrt(280.0) / (2.0 * std::numbers::pi * sigma))));
+    }
+    const auto harmonics = injection::profile_harmonics(p, band_, dt, count);
+    std::vector<std::complex<float>> spectrum(4097);
+    for (std::size_t i = 0; i < count; ++i) spectrum[i] = harmonics[i] * 8192.0;
     spectrum.back() = {};
     return injection::render(profile_fft_.inverse(spectrum), p, dt, n);
   }
@@ -154,6 +171,7 @@ class Generator {
 
   Fft profile_fft_;
   injection::Band band_;
+  bool skip_zero_harmonics_;
   std::unique_ptr<Fft> fft_;
   std::size_t size_ = 0;
   std::string family_;
@@ -161,12 +179,19 @@ class Generator {
   YAML::Node source_stats_;
 };
 
+gaffa::FfaSearchPlan native_plan(const YAML::Node& c) {
+  return gaffa::make_riptide_ffa_plan(c["nsamples"].as<std::size_t>(), c["tsamp"].as<double>(),
+      {.period_min = c["period_min"].as<double>(), .period_max = c["period_max"].as<double>(),
+       .bins_min = c["bins_min"].as<std::size_t>(), .bins_max = c["bins_max"].as<std::size_t>()});
+}
+
+YAML::Node score_peaks(std::vector<suite::Peak> raw, const YAML::Node& c,
+                       float floor, std::size_t tail, double search_seconds);
+
 class Search {
  public:
   Search(const YAML::Node& c, int device)
-      : plan_(gaffa::make_riptide_ffa_plan(c["nsamples"].as<std::size_t>(), c["tsamp"].as<double>(),
-            {.period_min = c["period_min"].as<double>(), .period_max = c["period_max"].as<double>(),
-             .bins_min = c["bins_min"].as<std::size_t>(), .bins_max = c["bins_max"].as<std::size_t>()})),
+      : plan_(native_plan(c)),
         program_(plan_, {.device_id = device}, {.series_tile_size = 1,
             .initial_peak_buffer_bytes = 16ULL * 1024 * 1024,
             .max_peak_buffer_bytes = 512ULL * 1024 * 1024}),
@@ -174,17 +199,39 @@ class Search {
 
   YAML::Node run(std::span<const float> input, const YAML::Node& c, float floor, std::size_t tail) {
     const auto start = Clock::now();
+    upload(input);
+    return run_uploaded(c, floor, tail, start);
+  }
+
+  void upload(std::span<const float> input) {
+    if (input.size() != device_.size()) throw std::invalid_argument("pulse suite input length mismatch");
     check(cudaMemcpy(device_.data(), input.data(), input.size_bytes(), cudaMemcpyHostToDevice));
+  }
+
+  float* device_data() noexcept { return device_.data(); }
+
+  YAML::Node run_uploaded(const YAML::Node& c, float floor, std::size_t tail,
+                          Clock::time_point start = Clock::now()) {
     std::vector<suite::Peak> raw;
     {
       const auto result = gaffa::search_ffa_raw_batch_cuda(program_,
-          {.data = device_.data(), .nseries = 1, .nsamples = input.size(), .device_id = program_.device_id()},
+          {.data = device_.data(), .nseries = 1, .nsamples = device_.size(), .device_id = program_.device_id()},
           {.snr_threshold = floor});
       if (!result.complete || !result.warnings.empty()) throw std::runtime_error("incomplete pulse suite search");
       raw.reserve(result.peaks.size());
       for (const auto& item : result.peaks) raw.push_back({item.peak.frequency, item.peak.snr});
     }
-    const double search_seconds = seconds(start);
+    return score_peaks(std::move(raw), c, floor, tail, seconds(start));
+  }
+
+ private:
+  gaffa::FfaSearchPlan plan_;
+  gaffa::CudaFfaProgram program_;
+  gaffa::CudaDeviceBuffer<float> device_;
+};
+
+YAML::Node score_peaks(std::vector<suite::Peak> raw, const YAML::Node& c,
+                       float floor, std::size_t tail, double search_seconds) {
     const auto scoring = Clock::now();
     const auto raw_count = raw.size();
     const double duration = c["duration"].as<double>();
@@ -258,13 +305,7 @@ class Search {
     output["scoring_seconds"] = seconds(scoring);
     output["complete"] = true;
     return output;
-  }
-
- private:
-  gaffa::FfaSearchPlan plan_;
-  gaffa::CudaFfaProgram program_;
-  gaffa::CudaDeviceBuffer<float> device_;
-};
+}
 
 struct Args {
   fs::path directory;
@@ -276,6 +317,10 @@ struct Args {
   std::size_t limit = 0;
   std::size_t shard = 0;
   std::size_t shards = 1;
+  fs::path output;
+  fs::path probes;
+  std::string profile_method;
+  std::set<std::string> case_ids;
 };
 
 std::size_t shard_number(std::string_view text) {
@@ -289,9 +334,15 @@ std::size_t shard_number(std::string_view text) {
 
 Args arguments(int argc, char** argv) {
   if (argc < 5) throw std::invalid_argument(
-      "usage: gaffa_pulse_suite_benchmark DIRECTORY generate|run TIER DEVICE [--resume] [--limit N] [--shard INDEX COUNT]");
+      "usage: gaffa_pulse_suite_benchmark DIRECTORY generate|run|oracle|profile|walk-probe|detect-probe TIER DEVICE [--limit N]"
+      " [--resume | --replace] [--shard INDEX COUNT] [--output PATH] [--case ID ...]"
+      " [--method riptide|presto|presto-gpu|walk-fit|walk-innov] [--probes PATH]");
   Args args{argv[1], argv[2], std::stoi(argv[3]), std::stoi(argv[4])};
-  if ((args.command != "generate" && args.command != "run") ||
+  const bool profile = args.command == "profile";
+  const bool probe = args.command == "walk-probe";
+  const bool detect = args.command == "detect-probe";
+  if ((!profile && !probe && !detect && args.command != "generate" &&
+       args.command != "run" && args.command != "oracle") ||
       (args.tier != 10 && args.tier != 30 && args.tier != 100 && args.tier != 200)) {
     throw std::invalid_argument("invalid command or tier");
   }
@@ -300,18 +351,379 @@ Args arguments(int argc, char** argv) {
     if (option == "--resume") args.resume = true;
     else if (option == "--replace") args.replace = true;
     else if (option == "--limit" && i + 1 < argc) args.limit = std::stoull(argv[++i]);
-    else if (option == "--shard" && i + 2 < argc && args.shards == 1) {
+    else if (option == "--output" && i + 1 < argc && (args.command == "oracle" || profile || probe || detect) &&
+             args.output.empty()) args.output = argv[++i];
+    else if (option == "--probes" && i + 1 < argc && (probe || detect) && args.probes.empty()) args.probes = argv[++i];
+    else if (option == "--method" && i + 1 < argc && (profile || detect) && args.profile_method.empty()) {
+      args.profile_method = argv[++i];
+    } else if (option == "--case" && i + 1 < argc && (args.command == "run" || profile)) {
+      if (!args.case_ids.emplace(argv[++i]).second) throw std::invalid_argument("duplicate --case");
+    } else if (option == "--shard" && i + 2 < argc && args.shards == 1) {
       args.shard = shard_number(argv[++i]);
       args.shards = shard_number(argv[++i]);
-      if (args.command != "run" || args.shards < 2 || args.shard >= args.shards) {
-        throw std::invalid_argument("--shard requires run and 0 <= INDEX < COUNT, with COUNT >= 2");
+      if (args.shards < 2 || args.shard >= args.shards) {
+        throw std::invalid_argument("--shard requires 0 <= INDEX < COUNT, with COUNT >= 2");
       }
     } else {
       throw std::invalid_argument("unknown pulse suite argument");
     }
   }
   if (args.resume && args.replace) throw std::invalid_argument("resume and replace are mutually exclusive");
+  if (!args.case_ids.empty() && (args.limit || args.shards != 1)) {
+    throw std::invalid_argument("--case cannot be combined with --limit or --shard");
+  }
+  if (args.command == "oracle" && (args.output.empty() || args.resume || args.replace)) {
+    throw std::invalid_argument("oracle requires a new --output file and does not support resume or replace");
+  }
+  if (profile && (args.output.empty() ||
+      (args.profile_method != "riptide" && args.profile_method != "presto" &&
+       args.profile_method != "presto-gpu" && args.profile_method != "walk-fit" &&
+       args.profile_method != "walk-innov"))) {
+    throw std::invalid_argument("profile requires --output DIRECTORY and a valid --method");
+  }
+  if (probe && (args.output.empty() || args.probes.empty() || args.resume || args.replace || args.limit ||
+                args.shards != 1)) {
+    throw std::invalid_argument("walk-probe requires --probes and a new --output file");
+  }
+  if (detect && (args.output.empty() || args.probes.empty() || args.resume || args.replace || args.limit ||
+                 args.shards != 1 || (args.profile_method != "presto" && args.profile_method != "walk-innov"))) {
+    throw std::invalid_argument("detect-probe needs --probes, --output and --method presto|walk-innov");
+  }
   return args;
+}
+
+void write_oracle(const Args& args, const std::vector<YAML::Node>& cases,
+                  Generator& generator, const std::string& token) {
+  std::map<std::string, std::vector<YAML::Node>> families;
+  for (const auto& c : cases) {
+    if (c["role"].as<std::string>() == "injection-blind" &&
+        c["kind"].as<std::string>() == "main") {
+      families[c["family_id"].as<std::string>()].push_back(c);
+    }
+  }
+  if (families.empty()) throw std::invalid_argument("oracle requires blind main injection cases");
+  const fs::path temporary = args.output.string() + ".tmp";
+  if (fs::exists(args.output) || fs::exists(temporary)) {
+    throw std::invalid_argument("oracle output or temporary file already exists");
+  }
+  if (args.output.has_parent_path()) fs::create_directories(args.output.parent_path());
+  std::ofstream output(temporary);
+  output.exceptions(std::ios::failbit | std::ios::badbit);
+  output << std::setprecision(17)
+         << "manifest_token,case_id,source_index,white_snr,oracle_snr,template_energy\n";
+
+  struct Variant {
+    std::string id;
+    double knee;
+    double alpha;
+  };
+  std::size_t fft_size = 0, completed = 0;
+  std::unique_ptr<Fft> fft;
+  const auto start = Clock::now();
+  for (const auto& [family, variants] : families) {
+    if (args.limit && completed >= args.limit) break;
+    const auto reference = variants.front();
+    const auto n = reference["nsamples"].as<std::size_t>();
+    const auto dt = reference["tsamp"].as<double>();
+    const auto sources = reference["sources"];
+    const auto source_contract = YAML::Dump(sources);
+    std::vector<Variant> models;
+    for (const auto& c : variants) {
+      if (n != c["nsamples"].as<std::size_t>() || dt != c["tsamp"].as<double>() ||
+          source_contract != YAML::Dump(c["sources"]) || !c["parent_id"].as<std::string>().empty()) {
+        throw std::runtime_error("oracle family does not share one original sampled waveform");
+      }
+      models.push_back({c["id"].as<std::string>(), c["knee_hz"].as<double>(), c["alpha"].as<double>()});
+    }
+    const bool needs_fft = std::any_of(models.begin(), models.end(), [](const auto& m) { return m.knee != 0; });
+    if (needs_fft && n != fft_size) {
+      fft.reset();
+      fft = std::make_unique<Fft>(n);
+      fft_size = n;
+    }
+    for (const auto& source : sources) {
+      auto waveform = generator.render(source, dt, n);
+      const auto norm = suite::center_template(waveform, source["snr"].as<double>());
+      const double white = std::sqrt(norm.energy) * norm.amplitude;
+      const auto spectrum = needs_fft ? fft->forward(waveform) : std::vector<std::complex<float>>{};
+      for (const auto& model : models) {
+        const double oracle = model.knee == 0.0 ? white
+            : norm.amplitude * suite::oracle_snr(spectrum, n, dt, model.knee, model.alpha);
+        output << token << ',' << model.id << ',' << source["source_index"].as<int>() << ','
+               << white << ',' << oracle << ',' << norm.energy << '\n';
+      }
+    }
+    ++completed;
+    if (completed % 8 == 0 || completed == families.size() || completed == args.limit) {
+      std::cout << "oracle_families=" << completed << '/' << families.size()
+                << " last_family=" << family << " elapsed_seconds=" << seconds(start) << std::endl;
+    }
+  }
+  output.close();
+  fs::rename(temporary, args.output);
+}
+
+void write_walk_probe(const Args& args, const std::map<std::string, YAML::Node>& cases,
+                      Generator& generator, const std::string& token) {
+  const auto probes = YAML::LoadFile(args.probes.string());
+  if (probes["manifest_token"].as<std::string>() != token || !probes["targets"].IsSequence() ||
+      probes["targets"].size() == 0 || fs::exists(args.output)) {
+    throw std::invalid_argument("invalid walk probe request or existing output");
+  }
+  const auto temporary = args.output.string() + ".tmp";
+  std::ofstream output(temporary);
+  output.exceptions(std::ios::failbit | std::ios::badbit);
+  output << "manifest_token,case_id,source_index,period_s,period_class,knee_hz,duration_s,"
+            "oracle_snr,trial_frequency,trial_width,trial_bins,trial_phase,numerator,old_noise_sd,"
+            "fitted_noise_sd,true_noise_sd,waveform_snr,fundamental_gain\n" << std::setprecision(17);
+  std::size_t n = 0;
+  std::unique_ptr<Fft> fft;
+  std::set<std::pair<std::string, std::size_t>> seen;
+  for (const auto& request : probes["targets"]) {
+    const auto id = request["case_id"].as<std::string>();
+    const auto& c = cases.at(id);
+    const auto index = request["source_index"].as<std::size_t>();
+    if (c["track"].as<std::string>() != "oracle-red" || c["alpha"].as<double>() != 2 ||
+        index >= c["sources"].size() || !seen.emplace(id, index).second) {
+      throw std::invalid_argument("walk probe expects unique v4 main-group sources");
+    }
+    const auto plan = native_plan(c);
+    if (plan.observation.nsamples != n) {
+      fft.reset();
+      n = plan.observation.nsamples;
+      fft = std::make_unique<Fft>(n);
+    }
+    const walk::WalkNoise model{request["white_variance"].as<double>(), request["step_variance"].as<double>()};
+    double weighted_input_sd;
+    {
+      auto samples = load_input(args.directory / c["input_file"].as<std::string>(), n);
+      if (hash_bytes(samples.data(), samples.size() * sizeof(float)) != request["input_fnv64"].as<std::string>()) {
+        throw std::runtime_error("walk probe observation differs from the archived input");
+      }
+      walk::apply_walk_precision(samples, model, 8192);
+      weighted_input_sd = gaffa::time_series_stats_cpu(samples).stddev;
+    }
+    const auto source = c["sources"][index];
+    const auto label = c["oracle_sources"][index];
+    auto signal = generator.render(source, plan.observation.tsamp_seconds, n);
+    const auto norm = suite::center_template(signal, source["snr"].as<double>());
+    const double reference_energy = label["template_energy"].as<double>();
+    if (std::abs(norm.energy / reference_energy - 1) > 2e-6) {
+      throw std::runtime_error("walk probe regenerated a different injection waveform");
+    }
+    for (float& visit : signal) visit *= norm.amplitude;
+    const double period = source["period"].as<double>();
+    const auto knee = c["knee_hz"].as<double>();
+    const auto probe = suite::probe_walk(signal, plan, 1 / period, knee, weighted_input_sd, model, *fft);
+    output << token << ',' << id << ',' << index << ',' << period << ',' << source["period_class"].as<int>()
+           << ',' << knee << ',' << c["requested_duration"].as<int>() << ',' << label["oracle_snr"].as<double>()
+           << ',' << probe.trial_frequency << ',' << probe.trial.width << ',' << probe.trial.task.bins
+           << ',' << probe.trial.phase << ',' << probe.fold_response << ',' << probe.white_sd << ','
+           << probe.fitted_sd << ',' << probe.true_sd << ',' << probe.waveform_snr << ','
+           << probe.fundamental_gain << '\n';
+    std::cout << "walk_probe completed=" << seen.size() << '/' << probes["targets"].size() << " case=" << id << std::endl;
+  }
+  output.close();
+  fs::rename(temporary, args.output);
+}
+
+void run_detection_probe(const Args& args, const std::map<std::string, YAML::Node>& cases,
+                         const YAML::Node& plan, const std::string& token) {
+  const auto request = YAML::LoadFile(args.probes.string());
+  if (plan["design"].as<std::string>("") != "oracle-stratified-v4" ||
+      request["manifest_token"].as<std::string>() != token || !request["cases"].IsSequence() ||
+      request["cases"].size() == 0) {
+    throw std::invalid_argument("invalid v4 detector probe selection");
+  }
+  const auto output = args.output / args.profile_method;
+  if (fs::exists(output)) throw std::invalid_argument("detector probe output already exists");
+  const bool presto = args.profile_method == "presto";
+  const auto floor = plan["detection_floor"].as<float>();
+  const auto tail = plan["candidate_tail"].as<std::size_t>();
+  std::size_t last_size = 0, completed = 0;
+  std::unique_ptr<Fft> fft;
+  std::unique_ptr<suite::DetectionProbe> probe;
+  for (const auto& node : request["cases"]) {
+    const auto id = node.as<std::string>();
+    const auto& c = cases.at(id);
+    if (c["bank"].as<std::string>() != "slow" || fs::exists(output / (id + ".yaml"))) {
+      throw std::invalid_argument("expected unique slow-bank probe cases");
+    }
+    const auto n = c["nsamples"].as<std::size_t>();
+    const auto dt = c["tsamp"].as<double>();
+    const bool warmup = n != last_size;
+    if (warmup) {
+      fft.reset();
+      probe.reset();
+      if (presto) fft = std::make_unique<Fft>(n);
+      probe = std::make_unique<suite::DetectionProbe>(native_plan(c), args.device);
+      last_size = n;
+    }
+    auto input = load_input(args.directory / c["input_file"].as<std::string>(), n);
+    const auto hash = hash_bytes(input.data(), input.size() * sizeof(float));
+    const auto generated = YAML::LoadFile((args.directory / "generated" / (id + ".yaml")).string());
+    if (generated["manifest_token"].as<std::string>() != token || generated["input_fnv64"].as<std::string>() != hash) {
+      throw std::runtime_error("detector probe input provenance mismatch");
+    }
+    if (presto) {
+      input = preprocess(input, dt, true, *fft);
+    } else {
+      walk::whiten_walk_inplace(input, walk::fit_walk_noise(input).noise);
+      gaffa::normalise_inplace_cpu(input);
+    }
+    if (warmup) probe->run(input, floor);
+    auto results = probe->run(input, floor);
+    auto window = YAML::Clone(c);
+    window["period_min"] = 5.0;
+    window["period_max"] = 20.0;
+    YAML::Node record;
+    record["input_fnv64"] = hash;
+    record["manifest_token"] = token;
+    record["case_id"] = id;
+    for (std::size_t i = 0; i < results.size(); ++i) {
+      auto scored = score_peaks(std::move(results[i].peaks), window, floor, tail, 0);
+      scored.remove("search_seconds");
+      scored["detector_ms"] = results[i].kernel_ms;
+      record[std::string(suite::detection_banks[i])] = scored;
+    }
+    save_yaml(output / (id + ".yaml"), record);
+    std::cout << args.profile_method << " detect_probe=" << ++completed << '/' << request["cases"].size()
+              << " last=" << id << std::endl;
+  }
+}
+
+void profile(const Args& args, const std::vector<YAML::Node>& cases,
+             const YAML::Node& plan, const std::string& token) {
+  if (plan["design"].as<std::string>("") != "oracle-stratified-v4" ||
+      fs::weakly_canonical(args.directory) == fs::weakly_canonical(args.output)) {
+    throw std::invalid_argument("profile requires the v4 suite and a separate output directory");
+  }
+  constexpr std::size_t block_samples = 8192;
+  const bool presto = args.profile_method == "presto";
+  const bool presto_gpu = args.profile_method == "presto-gpu";
+  const bool innovations = args.profile_method == "walk-innov";
+  const bool walk_fit = args.profile_method == "walk-fit" || innovations;
+  suite::DeviceMemoryPeak device_memory(args.device);
+  std::unique_ptr<Fft> fft;
+  std::unique_ptr<PrestoCuda> fft_gpu;
+  std::unique_ptr<Search> search;
+  std::pair<std::string, std::size_t> search_key;
+  std::size_t fft_device_bytes = 0;
+  std::size_t completed = 0;
+  const auto start = Clock::now();
+  for (const auto& c : cases) {
+    if (args.limit && completed >= args.limit) break;
+    const auto id = c["id"].as<std::string>();
+    const auto n = c["nsamples"].as<std::size_t>();
+    const auto dt = c["tsamp"].as<double>();
+    const auto result_path = args.output / "measurements" / id / (args.profile_method + ".yaml");
+    suite::reset_host_peak();
+    device_memory.current(true);
+    const auto read_start = Clock::now();
+    auto input = load_input(args.directory / c["input_file"].as<std::string>(), n);
+    const auto input_hash = hash_bytes(input.data(), input.size() * sizeof(float));
+    const auto generated = YAML::LoadFile((args.directory / "generated" / (id + ".yaml")).string());
+    if (generated["manifest_token"].as<std::string>() != token ||
+        generated["input_fnv64"].as<std::string>() != input_hash) {
+      throw std::runtime_error("profile input provenance mismatch");
+    }
+    const auto read_seconds = seconds(read_start);
+    if (fs::exists(result_path) && !args.replace) {
+      const auto old = YAML::LoadFile(result_path.string());
+      if (!args.resume || !old["complete"].as<bool>() || old["profile_schema"].as<int>() != 1 ||
+          old["manifest_token"].as<std::string>() != token || old["input_fnv64"].as<std::string>() != input_hash ||
+          old["method"].as<std::string>() != args.profile_method) {
+        throw std::runtime_error("existing profile is not resumable");
+      }
+    } else {
+      const auto key = std::pair{c["bank"].as<std::string>(), n};
+      double build_seconds = 0;
+      if (key != search_key) {
+        const auto build_start = Clock::now();
+        search.reset();
+        fft.reset();
+        fft_gpu.reset();
+        const auto before_fft = device_memory.current();
+        if (presto) fft = std::make_unique<Fft>(n);
+        if (presto_gpu) fft_gpu = std::make_unique<PrestoCuda>(n, 1, dt, args.device, nullptr);
+        const auto after_fft = device_memory.current();
+        fft_device_bytes = (presto || presto_gpu) && after_fft > before_fft ? after_fft - before_fft : 0;
+        search = std::make_unique<Search>(c, args.device);
+        search_key = key;
+        build_seconds = seconds(build_start);
+      }
+      const auto before = suite::host_memory();
+      suite::reset_host_peak();
+      const auto prep_start = Clock::now();
+      std::vector<float> prepared;
+      std::span<const float> series;
+      walk::NoiseFit fit;
+      std::size_t solve_bytes = 0;
+      if (presto_gpu) {
+        search->upload(input);
+        fft_gpu->enqueue(search->device_data());
+        fft_gpu->wait();
+      } else if (walk_fit) {
+        fit = walk::fit_walk_noise(input);
+        if (innovations) {
+          walk::whiten_walk_inplace(input, fit.noise);
+        } else {
+          solve_bytes = walk::apply_walk_precision(input, fit.noise, block_samples);
+        }
+        gaffa::normalise_inplace_cpu(input);
+        series = input;
+      } else {
+        prepared = presto ? preprocess(input, dt, true, *fft)
+                          : gaffa::preprocess_time_series_cpu(input, gaffa::make_riptide_preprocess_plan(dt));
+        series = prepared;
+      }
+      const auto prep_seconds = seconds(prep_start);
+      const auto prep_memory = suite::host_memory();
+      const auto floor = plan["detection_floor"].as<float>();
+      const auto tail = plan["candidate_tail"].as<std::size_t>();
+      auto output = presto_gpu ? search->run_uploaded(c, floor, tail) : search->run(series, c, floor, tail);
+      const auto cpu_peak = std::max({before.peak, prep_memory.peak, suite::host_memory().peak});
+      const auto gpu_peak = device_memory.peak();
+      output["preprocess_seconds"] = prep_seconds;
+      output["read_seconds"] = read_seconds;
+      output["plan_build_seconds"] = build_seconds;
+      output["prep_rss_before_bytes"] = before.rss;
+      output["prep_rss_peak_bytes"] = prep_memory.peak;
+      output["peak_rss_bytes"] = cpu_peak;
+      output["peak_device_bytes"] = gpu_peak;
+      output["fft_device_resident_delta_bytes"] = fft_device_bytes;
+      if (walk_fit) {
+        output["walk_white_variance"] = fit.noise.white_variance;
+        output["walk_step_variance"] = fit.noise.step_variance;
+        output["walk_fit_log_error"] = fit.mean_abs_log_error;
+        output["walk_fit_workspace_bytes"] = fit.workspace_bytes;
+        output["walk_solve_workspace_bytes"] = solve_bytes;
+        output["walk_block_samples"] = innovations ? 0 : block_samples;
+      }
+      output["profile_schema"] = 1;
+      output["case_id"] = id;
+      output["method"] = args.profile_method;
+      output["manifest_token"] = token;
+      output["input_fnv64"] = input_hash;
+      output["device_id"] = args.device;
+      output["build_stamp"] = std::string(__DATE__) + " " + __TIME__;
+      save_yaml(result_path, output);
+    }
+    std::cout << "method=" << args.profile_method << " completed=" << ++completed << '/' << cases.size()
+              << " case=" << id << " elapsed_seconds=" << seconds(start) << std::endl;
+  }
+  if (!args.case_ids.empty()) return;
+  YAML::Node status;
+  status["manifest_token"] = token;
+  status["tier"] = args.tier;
+  status["files"] = completed;
+  status["complete"] = completed == cases.size();
+  status["seconds"] = seconds(start);
+  status["shard_index"] = args.shard;
+  status["shard_count"] = args.shards;
+  status["method"] = args.profile_method;
+  save_yaml(args.output / ("profile-" + args.profile_method + "-" + std::to_string(args.shard) +
+                          "-of-" + std::to_string(args.shards) + ".yaml"), status);
 }
 
 void run(const Args& args) {
@@ -326,6 +738,15 @@ void run(const Args& args) {
   const auto token = hash_bytes(text.data(), text.size());
   const auto plan = YAML::Load(text);
   if (plan["version"].as<int>() != 1) throw std::runtime_error("unsupported suite schema");
+  const auto design = plan["design"].as<std::string>("");
+  const bool oracle_draft = design == "oracle-stratified-v4-draft";
+  const bool oracle_design = design == "oracle-stratified-v4";
+  if (oracle_draft && args.command != "oracle") {
+    throw std::invalid_argument("the oracle draft is not a materializable suite");
+  }
+  if (!oracle_draft && !oracle_design && args.shards > 1 && args.command != "run") {
+    throw std::invalid_argument("only oracle suites support sharded generation or oracle research");
+  }
   std::vector<YAML::Node> cases;
   std::map<std::string, YAML::Node> by_id;
   std::map<std::string, std::size_t> family_indices;
@@ -342,23 +763,47 @@ void run(const Args& args) {
     if (c["min_tier"].as<int>() <= args.tier) {
       const auto bytes = c["bytes"].as<std::uint64_t>();
       total_bytes += bytes;
+      if (!args.case_ids.empty() && !args.case_ids.contains(id)) continue;
       if (args.shards > 1) {
-        const auto family = family_indices.try_emplace(c["family_id"].as<std::string>(), family_indices.size()).first;
+        const auto family_key = (oracle_draft || oracle_design) ? "noise_family_id" : "family_id";
+        const auto family =
+            family_indices.try_emplace(c[family_key].as<std::string>(), family_indices.size()).first;
         if (family->second % args.shards != args.shard) continue;
       }
       cases.push_back(c);
       selected_bytes += bytes;
     }
   }
-  if (total_bytes >= std::uint64_t(args.tier) * 1000000000ULL) throw std::runtime_error("tier byte budget exceeded");
+  if (!oracle_draft && total_bytes >= std::uint64_t(args.tier) * 1000000000ULL) {
+    throw std::runtime_error("tier byte budget exceeded");
+  }
   if (args.shards > 1 && cases.empty()) throw std::runtime_error("shard selects no observations");
+  if (!args.case_ids.empty() && args.case_ids.size() != cases.size()) {
+    throw std::invalid_argument("--case selects an unknown or out-of-tier observation");
+  }
   std::cout << "phase=" << args.command << " tier=" << args.tier << " selected_files=" << cases.size()
             << " expected_bytes=" << selected_bytes << " manifest=" << token << std::endl;
+  if (args.command == "profile") {
+    profile(args, cases, plan, token);
+    return;
+  }
+  if (args.command == "detect-probe") {
+    run_detection_probe(args, by_id, plan, token);
+    return;
+  }
   const auto band = plan["band"];
   Generator generator({.low_mhz = band["low_mhz"].as<double>(),
       .high_mhz = band["high_mhz"].as<double>(), .channels = band["channels"].as<std::size_t>(),
       .reference_mhz = band["reference_mhz"].as<double>(),
-      .spectral_index = band["spectral_index"].as<double>()});
+      .spectral_index = band["spectral_index"].as<double>()}, oracle_draft || oracle_design);
+  if (args.command == "oracle") {
+    write_oracle(args, cases, generator, token);
+    return;
+  }
+  if (args.command == "walk-probe") {
+    write_walk_probe(args, by_id, generator, token);
+    return;
+  }
   std::unique_ptr<Fft> fft;
   std::unique_ptr<Search> search;
   std::string search_key;
@@ -467,6 +912,7 @@ void run(const Args& args) {
               << " case=" << id << " case_seconds=" << seconds(case_start)
               << " elapsed_seconds=" << seconds(start) << std::endl;
   }
+  if (!args.case_ids.empty()) return;
   YAML::Node finished;
   finished["tier"] = args.tier;
   finished["manifest_token"] = token;
@@ -536,6 +982,7 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "--self-test") {
       if (argc > 3) throw std::invalid_argument("self-test accepts at most one device id");
       self_test(argc == 3 ? std::stoi(argv[2]) : 0);
+      suite::test_detection_probe();
     } else run(arguments(argc, argv));
   } catch (const std::exception& error) {
     std::cerr << "error: " << error.what() << '\n';

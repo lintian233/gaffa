@@ -46,6 +46,14 @@ test-presto-whitening: configure
     {{ dev_env }} {{ bin }}/gaffa_whitening_tests
     {{ dev_env }} {{ bin }}/gaffa_presto_whitening_benchmark --self-test
 
+test-random-walk: configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_random_walk_tests
+    {{ dev_env }} ctest --test-dir {{ build_dir }} -R '^RandomWalk\.' --output-on-failure
+
+bench-random-walk mode="workspace" *args: configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_random_walk_benchmark
+    {{ dev_env }} /usr/bin/time -v {{ bin }}/gaffa_random_walk_benchmark "{{ mode }}" {{ args }}
+
 pulse_suite := "experiments/pulse_suite"
 
 test-pulse-injection: configure
@@ -92,3 +100,24 @@ report-pulse-extension output shards="1":
 
 analyze-pulse-extension input output *args:
     {{ dev_env }} python {{ pulse_suite }}/analyze_search.py "{{ input }}" "{{ output }}" {{ args }}
+
+audit-pulse-red-noise input output device="0": configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_pulse_suite_benchmark
+    {{ dev_env }} python {{ pulse_suite }}/pulse_suite.py "{{ input }}" --verify
+    {{ dev_env }} {{ bin }}/gaffa_pulse_suite_benchmark "{{ input }}" oracle 30 {{ device }} --output "{{ output }}/oracle.csv"
+    {{ dev_env }} python {{ pulse_suite }}/audit_red_noise.py "{{ input }}" "{{ output }}"
+
+plan-pulse-oracle output previous device="0": configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_pulse_suite_benchmark
+    {{ dev_env }} python {{ pulse_suite }}/oracle_suite.py draft "{{ output }}" "{{ previous }}"
+    {{ dev_env }} {{ bin }}/gaffa_pulse_suite_benchmark "{{ output }}/draft" oracle 30 {{ device }} --output "{{ output }}/draft/oracle.csv"
+    {{ dev_env }} python {{ pulse_suite }}/oracle_suite.py plan "{{ output }}" "{{ previous }}"
+
+generate-pulse-oracle output previous device="0": configure
+    {{ dev_env }} cmake --build {{ build_dir }} --target gaffa_pulse_suite_benchmark
+    {{ dev_env }} python {{ pulse_suite }}/oracle_suite.py stage "{{ output }}" "{{ previous }}"
+    {{ dev_env }} {{ bin }}/gaffa_pulse_suite_benchmark "{{ output }}" generate 30 {{ device }} --resume
+    {{ dev_env }} python {{ pulse_suite }}/oracle_suite.py verify "{{ output }}"
+
+report-pulse-oracle output *args:
+    {{ dev_env }} python {{ pulse_suite }}/summarize_oracle_suite.py "{{ output }}" {{ args }}

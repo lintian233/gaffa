@@ -41,9 +41,14 @@ def load_measurements(directory, plan, token, shards):
             if (status["shard_index"], status["shard_count"]) != (i, shards):
                 raise ValueError(f"incorrect shard marker for shard {i}")
             run_times.append(status["seconds"])
+    measurements, timings = load_case_measurements(directory, plan, token)
+    return measurements, timings, run_times
 
-    root = directory / "measurements"
-    expected = {root / c["id"] / f"{method}.yaml" for c in cases for method in METHODS}
+
+def load_case_measurements(directory, plan, token, *, root=None, methods=METHODS):
+    cases = plan["cases"]
+    root = root if root is not None else directory / "measurements"
+    expected = {root / c["id"] / f"{method}.yaml" for c in cases for method in methods}
     actual = set(root.glob("*/*.yaml"))
     if actual != expected:
         raise ValueError(f"measurement set is incomplete or unexpected: {len(expected - actual)} missing, "
@@ -56,7 +61,7 @@ def load_measurements(directory, plan, token, shards):
         if (generated["case_id"] != case_id or str(generated["manifest_token"]) != token or
                 (directory / case["input_file"]).stat().st_size != case["bytes"]):
             raise ValueError(f"stale generation record: {case_id}")
-        for method in METHODS:
+        for method in methods:
             item = read_yaml(root / case_id / f"{method}.yaml")
             if (not item["complete"] or str(item["manifest_token"]) != token or
                     item["case_id"] != case_id or item["method"] != method or
@@ -81,7 +86,7 @@ def load_measurements(directory, plan, token, shards):
                                 **{k: item[k] for k in ("device_id", "build_stamp", "preprocess_seconds",
                                                        "search_seconds", "scoring_seconds", "plan_build_seconds",
                                                        "raw_peaks", "grouped_candidates", "false_total_above_floor")}))
-    return measurements, timings, run_times
+    return measurements, timings
 
 
 def burden(samples, cut):

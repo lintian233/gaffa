@@ -6,10 +6,12 @@ target_link_libraries(gaffa_pulse_injection_benchmark PRIVATE
   gaffa_experiment_whitening CUDA::cufft
 )
 
-gaffa_add_experiment(gaffa_pulse_suite_benchmark pulse_suite_benchmark.cpp)
+gaffa_add_experiment(gaffa_pulse_suite_benchmark
+  pulse_suite_benchmark.cpp detection_probe.cu ../whitening/random_walk.cpp ../whitening/trial_score.cpp
+)
 gaffa_link_experiment_cuda(gaffa_pulse_suite_benchmark)
 target_link_libraries(gaffa_pulse_suite_benchmark PRIVATE
-  gaffa_experiment_whitening CUDA::cufft yaml-cpp::yaml-cpp
+  gaffa_experiment_presto_cuda yaml-cpp::yaml-cpp
 )
 
 if(BUILD_TESTING)
