@@ -168,6 +168,10 @@ TEST(Filterbank, NormalizesNegativeFoffToAscendingFrequency) {
             (std::vector<double>{997.0, 998.0, 999.0, 1000.0}));
   EXPECT_EQ((samples_as<std::uint8_t>(data)),
             (std::vector<std::uint8_t>{4, 3, 2, 1, 8, 7, 6, 5}));
+  const auto metadata = gaffa::read_filterbank_header(file.path());
+  EXPECT_EQ(metadata.nsamples, data.header.nsamples);
+  EXPECT_DOUBLE_EQ(metadata.tsamp, data.header.tsamp);
+  EXPECT_EQ(metadata.frequency_table, data.header.frequency_table);
 }
 
 TEST(Filterbank, CanPreserveFileOrder) {
@@ -191,6 +195,8 @@ TEST(Filterbank, CanPreserveFileOrder) {
             (std::vector<double>{1000.0, 999.0, 998.0, 997.0}));
   EXPECT_EQ((samples_as<std::uint8_t>(data)),
             (std::vector<std::uint8_t>{1, 2, 3, 4}));
+  const auto metadata = gaffa::read_filterbank_header(file.path(), options.channel_order);
+  EXPECT_EQ(metadata.frequency_table, data.header.frequency_table);
 }
 
 TEST(Filterbank, ReversesEachIfIndependently) {

@@ -73,6 +73,11 @@ struct FilterbankData {
   FilterbankSamples samples;
 };
 
+// Reads metadata and validates the payload size without loading sample data.
+FilterbankHeader read_filterbank_header(
+    const std::filesystem::path& path,
+    ChannelOrderPolicy channel_order = ChannelOrderPolicy::FrequencyAscending);
+
 FilterbankData read_filterbank(
     const std::filesystem::path& path,
     const FilterbankReadOptions& options = FilterbankReadOptions{});

@@ -356,6 +356,17 @@ FilterbankSamples read_typed_samples(std::istream& input,
 
 }  // namespace
 
+FilterbankHeader read_filterbank_header(const std::filesystem::path& path,
+                                        ChannelOrderPolicy channel_order) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    throw std::runtime_error("Failed to open filterbank file: " + path.string());
+  }
+  FilterbankHeader header = read_header(input, path);
+  normalize_frequency_metadata(header, should_reverse_channels(header, channel_order));
+  return header;
+}
+
 FilterbankData read_filterbank(const std::filesystem::path& path,
                                const FilterbankReadOptions& options) {
   std::ifstream input(path, std::ios::binary);
