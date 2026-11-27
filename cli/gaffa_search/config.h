@@ -19,6 +19,9 @@ enum class Backend {
   LokiCuda,
 };
 
+inline constexpr Backend kSearchBackendOrder[] = {
+    Backend::NativeCpu, Backend::NativeCuda, Backend::LokiCuda};
+
 enum class DedispersionBackend {
   CpuSubband,
   CudaSubband,
@@ -53,6 +56,7 @@ struct SearchRangeConfig {
   double duty_cycle_max = 0.20;
   double width_trial_spacing = 1.5;
   WindowMode window_mode = WindowMode::Truncate;
+  float snr_threshold = 7.5F;
   MotionRangeConfig motion{};
   gaffa::PeakReductionOptions reduction{};
 };
@@ -72,14 +76,12 @@ struct ResourceConfig {
   NativeCudaResourceConfig native_cuda{};
 };
 
-struct CandidateDetectionConfig {
-  float snr_threshold = 7.5F;
+struct SearchLimits {
   std::size_t max_peaks_per_dm = 0;
   std::size_t max_total_raw_peaks = 0;
 };
 
 struct CandidateConfig {
-  CandidateDetectionConfig detection{};
   gaffa::DmPeakGroupingOptions grouping{};
   gaffa::CandidateClusteringOptions clustering{};
   gaffa::HarmonicOptions harmonic{};
@@ -94,8 +96,8 @@ struct Config {
   DedispersionBackend dedispersion_backend =
       DedispersionBackend::CudaSubband;
   int dedispersion_device = 0;
-  std::vector<int> native_cuda_devices;
-  std::vector<int> loki_cuda_devices;
+  std::vector<int> native_cuda_devices{0};
+  std::vector<int> loki_cuda_devices{0};
 
   std::size_t dm_tile_size = 16;
   std::string preprocess = "auto";
@@ -105,6 +107,7 @@ struct Config {
   std::size_t ndm_per_nominal = 32;
 
   ResourceConfig resources{};
+  SearchLimits limits{};
   CandidateConfig candidate{};
   std::size_t print_candidates = 64;
 
@@ -112,6 +115,7 @@ struct Config {
   // directory for directory input. The CLI writes both .cand and .out.
   std::optional<std::filesystem::path> candidate_output;
   bool overwrite_output = false;
+  bool check_only = false;
 
   [[nodiscard]] double median_seconds() const noexcept {
     return running_median_seconds.value_or(5.0);
@@ -122,6 +126,7 @@ Config parse_arguments(int argc, char** argv);
 void print_usage(const char* program);
 void validate_config(const Config& config);
 std::string_view effective_preprocess(const Config& config);
+const std::vector<int>& search_devices(const Config& config, Backend backend);
 
 const char* backend_name(Backend backend) noexcept;
 const char* window_mode_name(WindowMode mode) noexcept;

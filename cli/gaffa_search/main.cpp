@@ -26,6 +26,13 @@ int main(int argc, char** argv) {
         gaffa_search::plan_output_paths(config, inputs);
     gaffa_search::validate_output_plan(output_plan,
                                        config.overwrite_output);
+    if (config.check_only) {
+      for (const auto& input : inputs) {
+        gaffa_search::render_config_check(std::cout, config,
+                                          gaffa_search::check_observation(config, input));
+      }
+      return EXIT_SUCCESS;
+    }
 
     {
       gaffa_search::ProgressTracker progress;

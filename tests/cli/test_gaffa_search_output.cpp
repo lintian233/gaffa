@@ -217,6 +217,7 @@ TEST(GaffaSearchOutput, RendersEffectiveSearchWindowsAndRanges) {
   EXPECT_NE(text.find("backend=native-cuda devices=[0,1]"),
             std::string::npos);
   EXPECT_NE(text.find("period=[0.018000,1.000000] s bins=[180,256] "
+                     "preprocess=riptide snr_threshold=7.5 "
                      "motion=frequency-only window=original"),
             std::string::npos);
   EXPECT_NE(text.find("backend=loki-cuda devices=[2]"),

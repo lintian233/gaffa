@@ -50,14 +50,11 @@ build-cli: configure-release
 build-cli-loki: configure-loki-release
     {{ dev_env }} cmake --build {{ loki_release_dir }} --target gaffa_search
 
-run-search input="tests/data/basetest.fil" dm_range="0:1:2" search_range="native-cpu:0.1:1:16:32" native_devices="0" loki_devices="0" dedisp_backend="cuda-subband" dedisp_device="0" print_candidates="64" cand="" overwrite="0": build-cli
-    {{ dev_env }} extra_args=(); if [ -n "{{ cand }}" ]; then extra_args+=(--cand "{{ cand }}"); fi; if [ "{{ overwrite }}" = "1" ]; then extra_args+=(--overwrite); fi; {{ release_dir }}/gaffa_search --input "{{ input }}" --dm-range "{{ dm_range }}" --search "{{ search_range }}" --native-devices "{{ native_devices }}" --loki-devices "{{ loki_devices }}" --dedisp-backend "{{ dedisp_backend }}" --dedisp-device "{{ dedisp_device }}" --print-candidates "{{ print_candidates }}" "${extra_args[@]}"
-
-run-search-config config="configs/search.yaml": build-cli
+run-search config="tests/data/example.yaml": build-cli
     {{ dev_env }} {{ release_dir }}/gaffa_search --config "{{ config }}"
 
-run-search-loki input="tests/data/basetest.fil" dm_range="0:1:2" search_range="loki-cuda:0.1:1:16:32:truncate" native_devices="0" loki_devices="0" dedisp_backend="cuda-subband" dedisp_device="0" print_candidates="64" cand="" overwrite="0": build-cli-loki
-    {{ dev_env }} extra_args=(); if [ -n "{{ cand }}" ]; then extra_args+=(--cand "{{ cand }}"); fi; if [ "{{ overwrite }}" = "1" ]; then extra_args+=(--overwrite); fi; {{ loki_release_dir }}/gaffa_search --input "{{ input }}" --dm-range "{{ dm_range }}" --search "{{ search_range }}" --native-devices "{{ native_devices }}" --loki-devices "{{ loki_devices }}" --dedisp-backend "{{ dedisp_backend }}" --dedisp-device "{{ dedisp_device }}" --print-candidates "{{ print_candidates }}" "${extra_args[@]}"
+run-search-loki config: build-cli-loki
+    {{ dev_env }} {{ loki_release_dir }}/gaffa_search --config "{{ config }}"
 
 install: deps-debug
     {{ dev_env }} python -m pip install -e ".[dev]" --no-build-isolation --force-reinstall \

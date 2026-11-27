@@ -45,6 +45,16 @@ struct SearchRunInfo {
   std::vector<std::string> warnings;
 };
 
+struct ObservationCheck {
+  std::filesystem::path input;
+  std::size_t nsamples = 0;
+  double tsamp_seconds = 0.0;
+  std::vector<SearchRunInfo> runs;
+};
+
+ObservationCheck check_observation(const Config& config,
+                                   const std::filesystem::path& input);
+
 struct FileResult {
   std::filesystem::path input;
   // Filterbank observation start time in Modified Julian Date. This is file

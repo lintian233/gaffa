@@ -59,16 +59,8 @@ const char* dedispersion_backend_name(DedispersionBackend backend) noexcept {
 }
 
 const char* effective_window_mode(const SearchRangeConfig& search) noexcept {
-  // Native FFA accepts arbitrary input lengths, so its truncate setting is a
-  // no-op. Native CUDA still honors an explicit zero-pad request in the
-  // current execution path; Loki requires a power-of-two search length for
-  // either non-original policy.
-  if ((search.backend == Backend::NativeCpu ||
-       search.backend == Backend::NativeCuda) &&
-      search.window_mode == WindowMode::Truncate) {
-    return "original";
-  }
-  return window_mode_name(search.window_mode);
+  return search.backend == Backend::LokiCuda ? window_mode_name(search.window_mode)
+                                            : "original";
 }
 
 std::string search_device_list(const Config& config,
@@ -76,10 +68,7 @@ std::string search_device_list(const Config& config,
   if (search.backend == Backend::NativeCpu) {
     return "host";
   }
-  if (search.backend == Backend::NativeCuda) {
-    return device_list(config.native_cuda_devices);
-  }
-  return device_list(config.loki_cuda_devices);
+  return device_list(search_devices(config, search.backend));
 }
 
 void write_motion_range(std::ostream& output,
@@ -115,9 +104,13 @@ void write_search_ranges(std::ostream& output, const Config& config) {
            << backend_name(search.backend) << " devices=["
            << search_device_list(config, search) << "]\n"
            << "      period=[" << fixed(search.period_min, 6) << ","
-           << fixed(search.period_max, 6) << "] s bins=["
-           << search.bins_min << "," << search.bins_max
-           << "] ";
+           << fixed(search.period_max, 6) << "] s";
+    output << " bins=[" << search.bins_min << "," << search.bins_max
+           << "] preprocess=" << effective_preprocess(config);
+    std::ostringstream threshold;
+    threshold << std::setprecision(std::numeric_limits<float>::max_digits10)
+              << search.snr_threshold;
+    output << " snr_threshold=" << threshold.str() << ' ';
     write_motion_range(output, search);
     output << " window=" << effective_window_mode(search) << '\n';
   }
@@ -213,8 +206,7 @@ void write_summary(std::ostream& output, const Config& config,
          << device_list(config.loki_cuda_devices) << "\n"
             "  dm tile size       "
          << config.dm_tile_size << "\n"
-            "  preprocess         "
-         << effective_preprocess(config) << "\n\n";
+         << '\n';
 
   write_search_ranges(output, config);
   output << "\nTiming\n"
@@ -356,6 +348,24 @@ void validate_output_plan(std::span<const OutputPaths> outputs,
       }
     }
   }
+}
+
+void render_config_check(std::ostream& output, const Config& config,
+                         const ObservationCheck& check) {
+  output << "Check: " << check.input.string() << '\n'
+         << "  samples=" << check.nsamples << " tsamp=" << check.tsamp_seconds << " s\n"
+         << "  dedispersion=" << dedispersion_backend_name(config.dedispersion_backend);
+  if (config.dedispersion_backend == DedispersionBackend::CudaSubband) {
+    output << " device=" << config.dedispersion_device;
+  }
+  output << " dm_tile_size=" << config.dm_tile_size << "\n\n";
+  write_search_ranges(output, config);
+  for (const auto& run : check.runs) {
+    output << "  dm_range=" << run.dm_range_id << " search_range=" << run.search_range_id
+           << " source_samples=" << run.coordinate.source_nsamples
+           << " search_samples=" << run.coordinate.prepared_nsamples << '\n';
+  }
+  output << "Check passed (metadata only; no search workspace allocated).\n";
 }
 
 void render_human_report(std::ostream& output, const Config& config,

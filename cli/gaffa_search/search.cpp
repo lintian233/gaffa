@@ -10,6 +10,7 @@
 #include "gaffa/filterbank.h"
 #include "gaffa/filterbank_view.h"
 #include "gaffa/harmonic.h"
+#include "gaffa/internal/dedispersion_delay.h"
 #include "gaffa/preprocessing.h"
 
 #include "progress.h"
@@ -31,6 +32,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -191,14 +193,10 @@ std::size_t floor_power_of_two(std::size_t value) {
 
 std::size_t prepared_length(const SearchRangeConfig& search,
                             std::size_t source_nsamples) {
-  if (search.backend == Backend::LokiCuda &&
-      search.window_mode == WindowMode::Truncate) {
-    return floor_power_of_two(source_nsamples);
-  }
-  if (search.window_mode == WindowMode::ZeroPad) {
-    return next_power_of_two(source_nsamples);
-  }
-  return source_nsamples;
+  if (search.backend != Backend::LokiCuda) return source_nsamples;
+  return search.window_mode == WindowMode::ZeroPad
+             ? next_power_of_two(source_nsamples)
+             : floor_power_of_two(source_nsamples);
 }
 
 gaffa::CandidateOptions make_candidate_options(const Config& config) {
@@ -271,7 +269,7 @@ void append_checked(gaffa::DmPeaks& destination, gaffa::DmPeaks source,
   const std::size_t source_size = source.size();
   const std::size_t destination_size = destination.size();
   const std::size_t limit =
-      config.candidate.detection.max_total_raw_peaks;
+      config.limits.max_total_raw_peaks;
   if (limit != 0 &&
       (destination.size() > limit || source.size() > limit - destination.size())) {
     throw std::runtime_error(
@@ -311,8 +309,8 @@ gaffa::DmPeaks run_native_cpu(
       gaffa::DmFfaOptions{
           .preprocess = preprocess,
           .search = {
-              .snr_threshold = config.candidate.detection.snr_threshold,
-              .max_peaks = config.candidate.detection.max_peaks_per_dm,
+              .snr_threshold = search.snr_threshold,
+              .max_peaks = config.limits.max_peaks_per_dm,
           },
           .reduction = search.reduction,
       }, &diagnostics);
@@ -330,9 +328,10 @@ template <typename ValueT>
 CudaSearchResult run_cuda_phase(
     const gaffa::DedispersedResult<ValueT>& dedispersed,
     const DmRangeRuntime& dm_range, const SearchRangeConfig& search,
-    const Config& config, double tsamp, std::vector<int> devices,
+    const Config& config, double tsamp,
     std::optional<std::size_t> peak_limit, ProgressTracker* progress) {
   const auto phase_begin = detail::DebugClock::now();
+  const auto& devices = search_devices(config, search.backend);
   check_device_ids(devices);
   const auto tiles = make_tiles(dedispersed.shape.ndm, config.dm_tile_size);
   DEBUGPRINT("cuda_phase begin dm_range=" << dm_range.id
@@ -352,8 +351,8 @@ CudaSearchResult run_cuda_phase(
     if (search.backend == Backend::NativeCuda) {
       workers.back()->prepare_native(
           search, dedispersed.shape.nsamples, tsamp,
-          config.candidate.detection.snr_threshold,
-          config.candidate.detection.max_peaks_per_dm, effective_preprocess(config),
+          search.snr_threshold,
+          config.limits.max_peaks_per_dm, effective_preprocess(config),
           config.median_seconds(),
           config.resources.native_cuda,
           search.reduction, std::is_same_v<ValueT, std::uint32_t>);
@@ -361,8 +360,8 @@ CudaSearchResult run_cuda_phase(
 #ifdef GAFFA_SEARCH_ENABLE_LOKI
       workers.back()->prepare_loki(
           search, dedispersed.shape.nsamples, tsamp,
-          config.candidate.detection.snr_threshold,
-          config.candidate.detection.max_peaks_per_dm, effective_preprocess(config),
+          search.snr_threshold,
+          config.limits.max_peaks_per_dm, effective_preprocess(config),
           config.median_seconds(),
           search.reduction);
 #else
@@ -390,8 +389,7 @@ CudaSearchResult run_cuda_phase(
     threads.emplace_back([&, worker_index] {
       try {
         while (!cancelled.load(std::memory_order_acquire)) {
-          const std::size_t tile_index =
-              next_tile.fetch_add(1, std::memory_order_relaxed);
+          const auto tile_index = next_tile.fetch_add(1, std::memory_order_relaxed);
           if (tile_index >= tiles.size()) {
             break;
           }
@@ -415,39 +413,23 @@ CudaSearchResult run_cuda_phase(
                                                        << tile.local_begin
                                                        << " dm_count=" << tile.count);
           CudaSearchResult search_result;
-          if constexpr (std::is_same_v<ValueT, std::uint32_t>) {
-            if (search.backend == Backend::NativeCuda) {
-              search_result = workers[worker_index]->run_native(
-                  source, tile.count, dedispersed.shape.nsamples, dms,
-                  dm_range.global_dm_index_begin + tile.local_begin);
-            } else {
-#ifdef GAFFA_SEARCH_ENABLE_LOKI
-              search_result = workers[worker_index]->run_loki(
-                  source, tile.count, dedispersed.shape.nsamples, dms,
-                  dm_range.global_dm_index_begin + tile.local_begin);
-#endif
-            }
+          auto& worker = *workers[worker_index];
+          const auto first_dm = dm_range.global_dm_index_begin + tile.local_begin;
+          if (search.backend == Backend::NativeCuda) {
+            search_result = worker.run_native(
+                source, tile.count, dedispersed.shape.nsamples, dms, first_dm);
           } else {
-            if (search.backend == Backend::NativeCuda) {
-              search_result = workers[worker_index]->run_native(
-                  source, tile.count, dedispersed.shape.nsamples, dms,
-                  dm_range.global_dm_index_begin + tile.local_begin);
-            } else {
 #ifdef GAFFA_SEARCH_ENABLE_LOKI
-              search_result = workers[worker_index]->run_loki(
-                  source, tile.count, dedispersed.shape.nsamples, dms,
-                  dm_range.global_dm_index_begin + tile.local_begin);
+            search_result = worker.run_loki(
+                source, tile.count, dedispersed.shape.nsamples, dms, first_dm);
 #endif
-            }
           }
           gaffa::DmPeaks& peaks = search_result.peaks;
-          const std::size_t count_after =
-              produced.fetch_add(peaks.size(), std::memory_order_relaxed) +
-              peaks.size();
+          const auto count_after = produced.fetch_add(peaks.size(), std::memory_order_relaxed)
+                                   + peaks.size();
           if (peak_limit && count_after > *peak_limit) {
             cancelled.store(true, std::memory_order_release);
-            throw std::runtime_error(
-                "maximum total raw peak limit exceeded");
+            throw std::runtime_error("maximum total raw peak limit exceeded");
           }
           auto& local = worker_results[worker_index];
           const std::size_t tile_peak_count = peaks.size();
@@ -568,7 +550,7 @@ void sort_peaks(gaffa::DmPeaks& peaks) {
 std::optional<std::size_t> remaining_peak_limit(
     const gaffa::DmPeaks& peaks, const Config& config) {
   const std::size_t limit =
-      config.candidate.detection.max_total_raw_peaks;
+      config.limits.max_total_raw_peaks;
   if (limit == 0) {
     return std::nullopt;
   }
@@ -657,7 +639,7 @@ void run_dm_range(const gaffa::FilterbankData& filterbank,
 
   // Run backend phases in a stable order. A worker owns one active Program,
   // so each search range is prepared, consumed, and released before the next
-  // range. Native CPU is first, then Native CUDA, then Loki CUDA.
+  // range.
   const auto run_backend = [&](Backend backend) {
     for (const auto& search : config.search_ranges) {
       if (search.backend != backend) {
@@ -709,27 +691,15 @@ void run_dm_range(const gaffa::FilterbankData& filterbank,
           break;
         }
         case Backend::NativeCuda:
-          {
-            CudaSearchResult search_result = run_cuda_phase(
+        case Backend::LokiCuda: {
+          CudaSearchResult search_result = run_cuda_phase(
               dedispersed, dm_range, search, config,
-              filterbank.header.tsamp, config.native_cuda_devices, peak_limit,
-              progress);
-            run.peaks = std::move(search_result.peaks);
-            run.complete = search_result.complete;
-            run.warnings = std::move(search_result.warnings);
-          }
+              filterbank.header.tsamp, peak_limit, progress);
+          run.peaks = std::move(search_result.peaks);
+          run.complete = search_result.complete;
+          run.warnings = std::move(search_result.warnings);
           break;
-        case Backend::LokiCuda:
-          {
-            CudaSearchResult search_result = run_cuda_phase(
-              dedispersed, dm_range, search, config,
-              filterbank.header.tsamp, config.loki_cuda_devices, peak_limit,
-              progress);
-            run.peaks = std::move(search_result.peaks);
-            run.complete = search_result.complete;
-            run.warnings = std::move(search_result.warnings);
-          }
-          break;
+        }
       }
       run.info.raw_peak_count = run.peaks.size();
       run.info.complete = run.complete;
@@ -751,9 +721,9 @@ void run_dm_range(const gaffa::FilterbankData& filterbank,
                                              << detail::debug_seconds(run_begin));
     }
   };
-  run_backend(Backend::NativeCpu);
-  run_backend(Backend::NativeCuda);
-  run_backend(Backend::LokiCuda);
+  for (const auto backend : kSearchBackendOrder) {
+    run_backend(backend);
+  }
   const auto search_end = std::chrono::steady_clock::now();
   timing.search_seconds +=
       std::chrono::duration<double>(search_end - search_begin).count();
@@ -801,6 +771,52 @@ RawSearchResult run_filterbank(const gaffa::FilterbankData& filterbank,
 }
 
 }  // namespace
+
+ObservationCheck check_observation(const Config& config,
+                                   const std::filesystem::path& input) {
+  const auto header = gaffa::read_filterbank_header(input);
+  if (header.nifs != 1 || header.nsamples <= 0 || !(header.tsamp > 0.0) ||
+      !std::isfinite(header.tsamp)) {
+    throw std::invalid_argument(input.string() + ": expected a nonempty single-IF observation with finite positive tsamp");
+  }
+  if (config.dedispersion_backend == DedispersionBackend::CudaSubband) {
+    check_device_ids({config.dedispersion_device});
+  }
+  for (const auto& range : config.search_ranges) {
+#ifndef GAFFA_SEARCH_ENABLE_LOKI
+    if (range.backend == Backend::LokiCuda) {
+      throw std::invalid_argument("loki-cuda was requested but GAFFA_ENABLE_LOKI is disabled");
+    }
+#endif
+    if (range.backend != Backend::NativeCpu) {
+      check_device_ids(search_devices(config, range.backend));
+    }
+  }
+  ObservationCheck result{.input = input,
+                          .nsamples = static_cast<std::size_t>(header.nsamples),
+                          .tsamp_seconds = header.tsamp,
+                          .runs = {}};
+  for (std::size_t index = 0; index < config.dm_ranges.size(); ++index) {
+    const auto plan = make_dedispersion_plan(header, config.dm_ranges[index]);
+    const auto source = gaffa::internal::valid_output_nsamples(
+        result.nsamples, gaffa::internal::multi_dm_max_delay(header.frequency_table, plan));
+    for (const auto& range : config.search_ranges) {
+      const auto prepared = prepared_length(range, source);
+      const auto description = input.string() + ": search range " + std::to_string(range.id) +
+                               " (" + backend_name(range.backend) + "): ";
+      if ((range.backend == Backend::NativeCpu || range.backend == Backend::NativeCuda) &&
+          range.period_min < header.tsamp * static_cast<double>(range.bins_min)) {
+        throw std::invalid_argument(description + "period_min is smaller than tsamp * bins_min");
+      }
+      result.runs.push_back({.dm_range_id = index,
+                             .search_range_id = range.id,
+                             .backend = range.backend,
+                             .coordinate = make_search_coordinate(source, prepared, header.tsamp),
+                             .warnings = {}});
+    }
+  }
+  return result;
+}
 
 FileResult search_file(const Config& config,
                        const std::filesystem::path& input,

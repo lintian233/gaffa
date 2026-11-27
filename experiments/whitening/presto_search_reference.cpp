@@ -54,8 +54,8 @@ cli::Report run(const cli::Config& config) {
   {
     cli::CudaWorker worker(device, config.dm_tile_size);
     worker.prepare_native(search, n, header.tsamp,
-                          config.candidate.detection.snr_threshold,
-                          config.candidate.detection.max_peaks_per_dm,
+                          search.snr_threshold,
+                          config.limits.max_peaks_per_dm,
                           "none", config.median_seconds(),
                           config.resources.native_cuda, search.reduction, false);
     reference::Fft fft(n);
@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
         config.search_ranges[0].window_mode != cli::WindowMode::Truncate ||
         config.native_cuda_devices.size() != 1 ||
         config.dedispersion_backend != cli::DedispersionBackend::CudaSubband ||
-        config.candidate.detection.max_total_raw_peaks != 0 || !config.candidate_output) {
+        config.limits.max_total_raw_peaks != 0 || !config.candidate_output || config.check_only) {
       throw std::invalid_argument("reference requires one native-cuda range, one DM range, "
                                   "one GPU, CUDA subband dedispersion and --cand");
     }

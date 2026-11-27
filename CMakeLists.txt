@@ -346,6 +346,20 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/check_gaffa_search_pipeline.py"
       $<TARGET_FILE:gaffa_search>
   )
+  add_test(NAME GaffaSearchPipeline.NativeCudaDefaults
+    COMMAND "${Python_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/check_gaffa_search_pipeline.py"
+      $<TARGET_FILE:gaffa_search> cuda)
+  set_tests_properties(GaffaSearchPipeline.NativeCudaDefaults
+    PROPERTIES SKIP_RETURN_CODE 77)
+  if(GAFFA_ENABLE_LOKI)
+    add_test(NAME GaffaSearchPipeline.LokiDefaultsAndMixedBackends
+      COMMAND "${Python_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/check_gaffa_search_pipeline.py"
+        $<TARGET_FILE:gaffa_search> loki)
+    set_tests_properties(GaffaSearchPipeline.LokiDefaultsAndMixedBackends
+      PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 endif()
 
 file(GLOB GAFFA_BENCHMARK_SOURCES CONFIGURE_DEPENDS
