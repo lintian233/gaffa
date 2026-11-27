@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gaffa/candidate_analysis.h"
+#include "gaffa/coherent_plan.h"
 #include "gaffa/peak_reduction.h"
 #include "gaffa/periodic_peak.h"
 
@@ -17,10 +18,12 @@ enum class Backend {
   NativeCpu,
   NativeCuda,
   LokiCuda,
+  CoherentCuda,
 };
 
 inline constexpr Backend kSearchBackendOrder[] = {
-    Backend::NativeCpu, Backend::NativeCuda, Backend::LokiCuda};
+    Backend::NativeCpu, Backend::NativeCuda, Backend::LokiCuda,
+    Backend::CoherentCuda};
 
 enum class DedispersionBackend {
   CpuSubband,
@@ -56,10 +59,18 @@ struct SearchRangeConfig {
   double duty_cycle_max = 0.20;
   double width_trial_spacing = 1.5;
   WindowMode window_mode = WindowMode::Truncate;
+  int harmonics = 16;
   float snr_threshold = 7.5F;
   MotionRangeConfig motion{};
   gaffa::PeakReductionOptions reduction{};
 };
+
+inline gaffa::CoherentSearchRange coherent_range(const SearchRangeConfig& search) {
+  return {.period_min = search.period_min,
+          .period_max = search.period_max,
+          .harmonics = search.harmonics,
+          .duty_cycle_max = search.duty_cycle_max};
+}
 
 inline constexpr std::size_t kDefaultNativeCudaMaxPeakMemoryBytes =
     1024ULL * 1024ULL * 1024ULL;
@@ -74,6 +85,8 @@ struct NativeCudaResourceConfig {
 
 struct ResourceConfig {
   NativeCudaResourceConfig native_cuda{};
+  std::size_t coherent_workspace_bytes = 0;
+  std::size_t coherent_frequency_chunk_size = 8192;
 };
 
 struct SearchLimits {
@@ -98,6 +111,7 @@ struct Config {
   int dedispersion_device = 0;
   std::vector<int> native_cuda_devices{0};
   std::vector<int> loki_cuda_devices{0};
+  std::vector<int> coherent_cuda_devices{0};
 
   std::size_t dm_tile_size = 16;
   std::string preprocess = "auto";

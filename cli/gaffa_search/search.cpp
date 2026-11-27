@@ -67,6 +67,30 @@ struct Tile {
   std::size_t count = 0;
 };
 
+class RawPeakBudget {
+ public:
+  explicit RawPeakBudget(std::size_t limit) : remaining_(limit) {}
+
+  void reserve(std::size_t count, std::string_view context) {
+    auto remaining = remaining_.load(std::memory_order_relaxed);
+    for (;;) {
+      if (count > remaining) {
+        throw std::runtime_error("maximum total raw peak limit exceeded" +
+                                 std::string(context) + ": requested=" +
+                                 std::to_string(count) + " remaining=" +
+                                 std::to_string(remaining));
+      }
+      if (remaining_.compare_exchange_weak(remaining, remaining - count,
+                                           std::memory_order_relaxed)) {
+        return;
+      }
+    }
+  }
+
+ private:
+  std::atomic<std::size_t> remaining_;
+};
+
 std::size_t checked_multiply(std::size_t lhs, std::size_t rhs,
                              const char* message) {
   if (lhs != 0 && rhs > std::numeric_limits<std::size_t>::max() / lhs) {
@@ -334,6 +358,10 @@ CudaSearchResult run_cuda_phase(
   const auto& devices = search_devices(config, search.backend);
   check_device_ids(devices);
   const auto tiles = make_tiles(dedispersed.shape.ndm, config.dm_tile_size);
+  const bool coherent = search.backend == Backend::CoherentCuda;
+  const auto active_devices = coherent
+      ? std::span(devices).first(std::min(devices.size(), tiles.size()))
+      : std::span(devices);
   DEBUGPRINT("cuda_phase begin dm_range=" << dm_range.id
                                              << " search_range=" << search.id
                                              << " backend="
@@ -343,8 +371,8 @@ CudaSearchResult run_cuda_phase(
                                              << " tiles=" << tiles.size()
                                              << " devices=" << devices.size());
   std::vector<std::unique_ptr<CudaWorker>> workers;
-  workers.reserve(devices.size());
-  for (const int device : devices) {
+  workers.reserve(active_devices.size());
+  for (const int device : active_devices) {
     const auto prepare_begin = detail::DebugClock::now();
     workers.push_back(std::make_unique<CudaWorker>(device,
                                                    config.dm_tile_size));
@@ -356,6 +384,10 @@ CudaSearchResult run_cuda_phase(
           config.median_seconds(),
           config.resources.native_cuda,
           search.reduction, std::is_same_v<ValueT, std::uint32_t>);
+    } else if (search.backend == Backend::CoherentCuda) {
+      workers.back()->prepare_coherent(
+          search, dedispersed.shape.nsamples, tsamp, config.limits.max_peaks_per_dm,
+          config.resources, std::is_same_v<ValueT, std::uint32_t>);
     } else {
 #ifdef GAFFA_SEARCH_ENABLE_LOKI
       workers.back()->prepare_loki(
@@ -378,9 +410,15 @@ CudaSearchResult run_cuda_phase(
 
   std::vector<CudaSearchResult> worker_results(workers.size());
   std::vector<std::exception_ptr> worker_errors(workers.size());
-  std::atomic<std::size_t> next_tile = 0;
+  // Give each active coherent worker its first tile; balance the rest dynamically.
+  std::atomic<std::size_t> next_tile = coherent ? workers.size() : 0;
   std::atomic<bool> cancelled = false;
-  std::atomic<std::size_t> produced = 0;
+  RawPeakBudget peak_budget(peak_limit.value_or(0));
+  const gaffa::CoherentPeakReservation reserve_coherent_peaks = coherent && peak_limit
+      ? gaffa::CoherentPeakReservation([&peak_budget](std::size_t hits) {
+          peak_budget.reserve(hits, " before coherent peak download");
+        })
+      : gaffa::CoherentPeakReservation{};
   std::vector<std::thread> threads;
   threads.reserve(workers.size());
 
@@ -388,8 +426,10 @@ CudaSearchResult run_cuda_phase(
        ++worker_index) {
     threads.emplace_back([&, worker_index] {
       try {
+        bool use_first_tile = coherent;
         while (!cancelled.load(std::memory_order_acquire)) {
-          const auto tile_index = next_tile.fetch_add(1, std::memory_order_relaxed);
+          const auto tile_index = std::exchange(use_first_tile, false)
+              ? worker_index : next_tile.fetch_add(1, std::memory_order_relaxed);
           if (tile_index >= tiles.size()) {
             break;
           }
@@ -418,6 +458,8 @@ CudaSearchResult run_cuda_phase(
           if (search.backend == Backend::NativeCuda) {
             search_result = worker.run_native(
                 source, tile.count, dedispersed.shape.nsamples, dms, first_dm);
+          } else if (coherent) {
+            search_result = worker.run_coherent(source, dms, first_dm, reserve_coherent_peaks);
           } else {
 #ifdef GAFFA_SEARCH_ENABLE_LOKI
             search_result = worker.run_loki(
@@ -425,15 +467,13 @@ CudaSearchResult run_cuda_phase(
 #endif
           }
           gaffa::DmPeaks& peaks = search_result.peaks;
-          const auto count_after = produced.fetch_add(peaks.size(), std::memory_order_relaxed)
-                                   + peaks.size();
-          if (peak_limit && count_after > *peak_limit) {
-            cancelled.store(true, std::memory_order_release);
-            throw std::runtime_error("maximum total raw peak limit exceeded");
+          if (peak_limit && !coherent) {
+            peak_budget.reserve(peaks.size(), "");
           }
           auto& local = worker_results[worker_index];
           const std::size_t tile_peak_count = peaks.size();
           local.complete &= search_result.complete;
+          local.workspace_bytes = std::max(local.workspace_bytes, search_result.workspace_bytes);
           local.warnings.insert(local.warnings.end(),
                                 search_result.warnings.begin(),
                                 search_result.warnings.end());
@@ -494,6 +534,7 @@ CudaSearchResult run_cuda_phase(
   const auto combine_begin = detail::DebugClock::now();
   for (auto& local : worker_results) {
     result.complete &= local.complete;
+    result.workspace_bytes = std::max(result.workspace_bytes, local.workspace_bytes);
     result.warnings.insert(result.warnings.end(), local.warnings.begin(),
                            local.warnings.end());
     output.insert(output.end(), std::make_move_iterator(local.peaks.begin()),
@@ -639,7 +680,7 @@ void run_dm_range(const gaffa::FilterbankData& filterbank,
 
   // Run backend phases in a stable order. A worker owns one active Program,
   // so each search range is prepared, consumed, and released before the next
-  // range.
+  // range. Coherent runs after the existing FFA phases.
   const auto run_backend = [&](Backend backend) {
     for (const auto& search : config.search_ranges) {
       if (search.backend != backend) {
@@ -691,13 +732,15 @@ void run_dm_range(const gaffa::FilterbankData& filterbank,
           break;
         }
         case Backend::NativeCuda:
-        case Backend::LokiCuda: {
+        case Backend::LokiCuda:
+        case Backend::CoherentCuda: {
           CudaSearchResult search_result = run_cuda_phase(
               dedispersed, dm_range, search, config,
               filterbank.header.tsamp, peak_limit, progress);
           run.peaks = std::move(search_result.peaks);
           run.complete = search_result.complete;
           run.warnings = std::move(search_result.warnings);
+          run.info.workspace_bytes = search_result.workspace_bytes;
           break;
         }
       }
@@ -807,6 +850,13 @@ ObservationCheck check_observation(const Config& config,
       if ((range.backend == Backend::NativeCpu || range.backend == Backend::NativeCuda) &&
           range.period_min < header.tsamp * static_cast<double>(range.bins_min)) {
         throw std::invalid_argument(description + "period_min is smaller than tsamp * bins_min");
+      }
+      if (range.backend == Backend::CoherentCuda) {
+        try {
+          gaffa::validate_coherent_search_geometry(prepared, header.tsamp, coherent_range(range));
+        } catch (const std::invalid_argument& error) {
+          throw std::invalid_argument(description + error.what());
+        }
       }
       result.runs.push_back({.dm_range_id = index,
                              .search_range_id = range.id,

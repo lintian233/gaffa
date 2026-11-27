@@ -78,7 +78,7 @@ bool only_native_cuda_ffa(const Config& config) {
   for (const auto& search : config.search_ranges) {
     if (search.backend == Backend::NativeCuda) {
       has_native = true;
-    } else {
+    } else if (search.backend != Backend::CoherentCuda) {
       return false;
     }
   }
@@ -118,6 +118,12 @@ void validate_config_impl(const Config& config) {
       config.preprocess != "auto") {
     throw std::invalid_argument(
         "preprocess.kind must be auto, none, normalise, riptide, or presto");
+  }
+  const bool has_ffa = std::ranges::any_of(config.search_ranges, [](const auto& range) {
+    return range.backend != Backend::CoherentCuda;
+  });
+  if (!has_ffa && (config.preprocess != "auto" || config.running_median_seconds)) {
+    throw std::invalid_argument("preprocess only applies to Native FFA and Loki");
   }
   if (config.preprocess == "presto") {
     if (!only_native_cuda_ffa(config)) {
@@ -182,6 +188,17 @@ void validate_config_impl(const Config& config) {
       throw std::invalid_argument(
           "search duty_cycle_max must be finite and in (0, 1)");
     }
+    if (search.backend == Backend::CoherentCuda) {
+      if (search.harmonics < 2 || search.harmonics > 64 ||
+          search.snr_threshold < 0.0F ||
+          config.resources.coherent_frequency_chunk_size == 0 ||
+          config.resources.coherent_frequency_chunk_size > 65536) {
+        throw std::invalid_argument(
+            "coherent-cuda requires harmonics in [2,64], a non-negative SNR "
+            "threshold and frequency_chunk_size in [1,65536]");
+      }
+      continue;
+    }
     if (search.bins_min <= 1 || search.bins_max < search.bins_min) {
       throw std::invalid_argument("invalid search bins range");
     }
@@ -233,6 +250,7 @@ const std::vector<int>& search_devices(const Config& config, Backend backend) {
   switch (backend) {
     case Backend::NativeCuda: return config.native_cuda_devices;
     case Backend::LokiCuda: return config.loki_cuda_devices;
+    case Backend::CoherentCuda: return config.coherent_cuda_devices;
     case Backend::NativeCpu: break;
   }
   throw std::logic_error("CPU search does not have CUDA search devices");
@@ -307,6 +325,8 @@ const char* backend_name(Backend backend) noexcept {
       return "native-cuda";
     case Backend::LokiCuda:
       return "loki-cuda";
+    case Backend::CoherentCuda:
+      return "coherent-cuda";
   }
   return "unknown";
 }

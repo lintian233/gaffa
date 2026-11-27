@@ -2,6 +2,7 @@
 
 #include "config.h"
 
+#include "gaffa/coherent_cuda.h"
 #include "gaffa/periodic_peak.h"
 
 #include <cstddef>
@@ -17,6 +18,7 @@ struct CudaSearchResult {
   gaffa::DmPeaks peaks;
   bool complete = true;
   std::vector<std::string> warnings;
+  std::size_t workspace_bytes = 0;
 };
 
 class CudaWorker {
@@ -30,6 +32,18 @@ class CudaWorker {
   CudaWorker& operator=(CudaWorker&&) noexcept;
 
   [[nodiscard]] int device_id() const noexcept;
+
+  void prepare_coherent(const SearchRangeConfig& search, std::size_t nsamples,
+                        double tsamp, std::size_t max_peaks,
+                        const ResourceConfig& resources, bool uint32_input);
+  CudaSearchResult run_coherent(std::span<const std::uint32_t> tile,
+                                std::span<const double> dms,
+                                std::size_t first_dm,
+                                const gaffa::CoherentPeakReservation& reserve_peaks);
+  CudaSearchResult run_coherent(std::span<const float> tile,
+                                std::span<const double> dms,
+                                std::size_t first_dm,
+                                const gaffa::CoherentPeakReservation& reserve_peaks);
 
   void prepare_native(const SearchRangeConfig& search,
                       std::size_t source_nsamples, double tsamp,

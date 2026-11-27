@@ -128,12 +128,18 @@ TEST(GaffaSearchConfig, MixedFfaUsesRiptideAndLokiDefaultsToTruncate) {
   expect_invalid(yaml + "preprocess: {kind: presto}\n", "requires only native-cuda");
 }
 
-TEST(GaffaSearchConfig, PrestoMemoryBudgetPreservesDefault) {
+TEST(GaffaSearchConfig, CoherentDoesNotAffectNativePrestoDefault) {
   const auto config = parse_yaml(base + native + R"(
+  coherent-cuda:
+    ranges:
+      - {period: [25ms, 2s]}
 execution:
   native-cuda: {max_preprocess_memory: 256MiB}
 )");
-  ASSERT_EQ(config.search_ranges.size(), 1U);
+  ASSERT_EQ(config.search_ranges.size(), 2U);
+  EXPECT_EQ(config.search_ranges[1].backend, Backend::CoherentCuda);
+  EXPECT_EQ(config.search_ranges[1].harmonics, 16);
+  EXPECT_EQ(config.resources.coherent_frequency_chunk_size, 8192U);
   EXPECT_EQ(config.resources.native_cuda.max_preprocess_memory_bytes, 256U * 1024 * 1024);
   EXPECT_EQ(gaffa_search::effective_preprocess(config), "presto");
 }
@@ -154,17 +160,22 @@ search:
     reduction: {top_k: 3, max_groups: 64, phase_tolerance_cycles: 0.05}
     ranges:
       - {period: [100ms, 2s], bins: [128, 256], accel: [-5, 5], jerk: [-0.2, 0.2]}
+  coherent-cuda:
+    snr_threshold: 10
+    ranges:
+      - {period: [100ms, 2s], harmonics: 32}
 execution:
   dm_tile_size: 8
   devices: [2, 1]
   dedispersion: {subband_channels: 16, ndm_per_nominal: 4}
   native-cuda: {max_peak_memory: 4GiB}
   loki-cuda: {devices: [3]}
+  coherent-cuda: {frequency_chunk_size: 1024, max_workspace_memory: 128MiB}
   limits: {max_peaks_per_dm: 32, max_total_raw_peaks: 100}
 )");
   ASSERT_EQ(config.dm_ranges.size(), 2U);
   EXPECT_DOUBLE_EQ(config.dm_ranges[1].dm_step, 1.0);
-  ASSERT_EQ(config.search_ranges.size(), 3U);
+  ASSERT_EQ(config.search_ranges.size(), 4U);
   const auto& ranges = config.search_ranges;
   EXPECT_EQ(ranges[0].snr_threshold, 8.0F);
   EXPECT_DOUBLE_EQ(ranges[0].width_trial_spacing, 1.25);
@@ -180,13 +191,18 @@ execution:
   ASSERT_TRUE(ranges[2].motion.jerk);
   EXPECT_DOUBLE_EQ(ranges[2].motion.accel->minimum, -5.0);
   EXPECT_DOUBLE_EQ(ranges[2].motion.jerk->maximum, 0.2);
+  EXPECT_EQ(ranges[3].harmonics, 32);
+  EXPECT_EQ(ranges[3].snr_threshold, 10.0F);
   EXPECT_EQ(config.native_cuda_devices, (std::vector<int>{1, 2}));
   EXPECT_EQ(config.loki_cuda_devices, (std::vector<int>{3}));
+  EXPECT_EQ(config.coherent_cuda_devices, (std::vector<int>{1, 2}));
   EXPECT_EQ(config.dedispersion_device, 0);
   EXPECT_EQ(config.subband_channels, 16U);
   EXPECT_EQ(config.ndm_per_nominal, 4U);
   EXPECT_EQ(config.dm_tile_size, 8U);
   EXPECT_EQ(config.resources.native_cuda.max_peak_memory_bytes, 4ULL * 1024 * 1024 * 1024);
+  EXPECT_EQ(config.resources.coherent_workspace_bytes, 128U * 1024 * 1024);
+  EXPECT_EQ(config.resources.coherent_frequency_chunk_size, 1024U);
   EXPECT_EQ(config.limits.max_peaks_per_dm, 32U);
   EXPECT_EQ(config.limits.max_total_raw_peaks, 100U);
 }
@@ -254,6 +270,10 @@ TEST(GaffaSearchConfig, RejectsInvalidKeysUnitsRangesAndResources) {
   }
   expect_invalid(base + "search: {loki-cuda: {ranges: [{period: [1s, 2s], bins: [8, 8], jerk: [-1, 1]}]}}\n",
                  "requires accel");
+  expect_invalid(base + "search: {coherent-cuda: {ranges: [{period: [1s, 2s], bins: [8, 8]}]}}\n",
+                 "not valid");
+  expect_invalid(base + "search: {coherent-cuda: {ranges: [{period: [1s, 2s], harmonics: 65}]}}\n",
+                 "harmonics");
   expect_invalid("version: 2\ninput: test.fil\ndm: [{low: 0, step: 1, count: 2},"
                  " {low: 1, step: 1, count: 1}]\n" + native, "must not overlap");
 }

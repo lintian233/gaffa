@@ -2,6 +2,7 @@
 
 #include "debug.h"
 
+#include "gaffa/coherent_cuda.h"
 #include "gaffa/cuda_memory.h"
 #include "gaffa/ffa_cuda.h"
 #include "gaffa/ffa_plan.h"
@@ -24,8 +25,10 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace gaffa_search {
@@ -119,6 +122,7 @@ struct CudaWorker::Impl {
     None,
     Native,
     Loki,
+    Coherent,
   };
 
   int device_id = 0;
@@ -135,6 +139,7 @@ struct CudaWorker::Impl {
 
   std::unique_ptr<gaffa::CudaPreprocessProgram> preprocess;
   std::unique_ptr<gaffa::CudaFfaProgram> native;
+  std::unique_ptr<gaffa::CudaCoherentProgram> coherent;
 #ifdef GAFFA_SEARCH_ENABLE_LOKI
   std::unique_ptr<gaffa::LokiPffaProgram> loki;
 #endif
@@ -157,6 +162,11 @@ struct CudaWorker::Impl {
     }
     if (native != nullptr) {
       native->clear();
+    }
+    if (coherent != nullptr) {
+      check_cuda(cudaSetDevice(device_id), "cudaSetDevice worker reset");
+      check_cuda(cudaStreamSynchronize(stream->stream), "finish coherent worker");
+      coherent.reset();
     }
     preprocess.reset();
     native.reset();
@@ -364,6 +374,46 @@ struct CudaWorker::Impl {
 
   gaffa::CudaTimeSeriesBatchView active_prepared{};
 
+  template <typename T>
+  CudaSearchResult run_coherent_tile(std::span<const T> tile,
+                                     std::span<const double> dms,
+                                     std::size_t first_dm,
+                                     const gaffa::CoherentPeakReservation& reserve_peaks) {
+    if (!coherent || dms.empty() || dms.size() > tile_capacity ||
+        tile.size() != checked_multiply(dms.size(), source_nsamples,
+                                        "coherent input tile size overflow")) {
+      throw std::invalid_argument("invalid coherent CUDA worker tile");
+    }
+    check_cuda(cudaSetDevice(device_id), "cudaSetDevice coherent worker");
+    CudaSearchResult result;
+    result.workspace_bytes = coherent->workspace_bytes() +
+                             source_float.bytes() + raw_input.bytes();
+    const auto limit = max_peaks == 0 ? std::nullopt : std::optional(max_peaks);
+    for (std::size_t row = 0; row < dms.size(); ++row) {
+      const auto host = tile.subspan(row * source_nsamples, source_nsamples);
+      if constexpr (std::is_same_v<T, std::uint32_t>) {
+        check_cuda(cudaMemcpyAsync(raw_input.data(), host.data(), host.size_bytes(),
+                                   cudaMemcpyHostToDevice, stream->stream),
+                   "coherent uint32 row upload");
+        gaffa::convert_time_series_batch_to_float_cuda(
+            std::as_const(raw_input).as_span(device_id), 1, source_nsamples,
+            source_float.as_span(device_id),
+            {.device_id = device_id, .threads_per_block = 256,
+             .stream = stream->stream, .synchronize_after_call = false});
+      } else {
+        check_cuda(cudaMemcpyAsync(source_float.data(), host.data(), host.size_bytes(),
+                                   cudaMemcpyHostToDevice, stream->stream),
+                   "coherent float row upload");
+      }
+      const auto peaks = coherent->search(std::as_const(source_float).as_span(device_id),
+                                          snr_threshold, limit, reserve_peaks);
+      for (const auto& peak : peaks) {
+        result.peaks.push_back({.dm = dms[row], .dm_index = first_dm + row, .peak = peak});
+      }
+    }
+    return result;
+  }
+
   gaffa::DmPeaks attach(gaffa::SeriesPeaks peaks,
                         std::span<const double> dms,
                         std::size_t global_dm_index_begin) const {
@@ -483,6 +533,57 @@ CudaWorker::CudaWorker(CudaWorker&&) noexcept = default;
 CudaWorker& CudaWorker::operator=(CudaWorker&&) noexcept = default;
 
 int CudaWorker::device_id() const noexcept { return impl_->device_id; }
+
+void CudaWorker::prepare_coherent(const SearchRangeConfig& search,
+                                  std::size_t nsamples, double tsamp,
+                                  std::size_t max_peaks,
+                                  const ResourceConfig& resources,
+                                  bool uint32_input) {
+  impl_->release_programs();
+  const int device = impl_->device_id;
+  check_cuda(cudaSetDevice(device), "cudaSetDevice coherent worker prepare");
+  const auto input_bytes = checked_multiply(
+      nsamples, sizeof(float) + (uint32_input ? sizeof(std::uint32_t) : 0),
+      "coherent input workspace overflow");
+  std::size_t available = 0;
+  std::size_t total = 0;
+  check_cuda(cudaMemGetInfo(&available, &total), "query coherent worker device memory");
+  const auto cap = resources.coherent_workspace_bytes;
+  const auto budget = cap != 0 ? std::min(cap, available) : available;
+  if (input_bytes >= budget) {
+    throw std::runtime_error("coherent CUDA input exceeds workspace budget: device=" +
+                             std::to_string(device) + " input_bytes=" +
+                             std::to_string(input_bytes) + " budget=" +
+                             std::to_string(budget));
+  }
+  impl_->source_float = gaffa::CudaDeviceBuffer<float>(nsamples);
+  if (uint32_input) impl_->raw_input = gaffa::CudaDeviceBuffer<std::uint32_t>(nsamples);
+  impl_->coherent = std::make_unique<gaffa::CudaCoherentProgram>(
+      nsamples, tsamp, coherent_range(search),
+      gaffa::CudaCoherentOptions{
+          .device_id = device,
+          .frequency_chunk_size = resources.coherent_frequency_chunk_size,
+          .workspace_bytes_limit = budget - input_bytes,
+          .stream = impl_->stream->stream});
+  impl_->source_nsamples = nsamples;
+  impl_->snr_threshold = search.snr_threshold;
+  impl_->max_peaks = max_peaks;
+  impl_->active_backend = Impl::ActiveBackend::Coherent;
+}
+
+CudaSearchResult CudaWorker::run_coherent(std::span<const std::uint32_t> tile,
+                                          std::span<const double> dms,
+                                          std::size_t first_dm,
+                                          const gaffa::CoherentPeakReservation& reserve_peaks) {
+  return impl_->run_coherent_tile(tile, dms, first_dm, reserve_peaks);
+}
+
+CudaSearchResult CudaWorker::run_coherent(std::span<const float> tile,
+                                          std::span<const double> dms,
+                                          std::size_t first_dm,
+                                          const gaffa::CoherentPeakReservation& reserve_peaks) {
+  return impl_->run_coherent_tile(tile, dms, first_dm, reserve_peaks);
+}
 
 void CudaWorker::prepare_native(const SearchRangeConfig& search,
                                 std::size_t source_nsamples, double tsamp,

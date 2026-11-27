@@ -105,14 +105,31 @@ void write_search_ranges(std::ostream& output, const Config& config) {
            << search_device_list(config, search) << "]\n"
            << "      period=[" << fixed(search.period_min, 6) << ","
            << fixed(search.period_max, 6) << "] s";
-    output << " bins=[" << search.bins_min << "," << search.bins_max
-           << "] preprocess=" << effective_preprocess(config);
+    if (search.backend == Backend::CoherentCuda) {
+      output << " harmonics=" << search.harmonics
+             << " chunk=" << config.resources.coherent_frequency_chunk_size
+             << " preprocess=presto-spectrum";
+    } else {
+      output << " bins=[" << search.bins_min << "," << search.bins_max
+             << "] preprocess=" << effective_preprocess(config);
+    }
     std::ostringstream threshold;
     threshold << std::setprecision(std::numeric_limits<float>::max_digits10)
               << search.snr_threshold;
     output << " snr_threshold=" << threshold.str() << ' ';
     write_motion_range(output, search);
     output << " window=" << effective_window_mode(search) << '\n';
+  }
+}
+
+void write_coherent_runs(std::ostream& output, std::span<const SearchRunInfo> runs) {
+  for (const auto& run : runs) {
+    if (run.backend != Backend::CoherentCuda) continue;
+    output << "  coherent-cuda dm_range=" << run.dm_range_id
+           << " search_range=" << run.search_range_id
+           << " samples=" << run.coordinate.prepared_nsamples
+           << " workspace_bytes_per_device_max=" << run.workspace_bytes
+           << " peaks=" << run.raw_peak_count << '\n';
   }
 }
 
@@ -209,6 +226,7 @@ void write_summary(std::ostream& output, const Config& config,
          << '\n';
 
   write_search_ranges(output, config);
+  write_coherent_runs(output, report.search_runs);
   output << "\nTiming\n"
             "  read               "
          << report.timing.read_seconds << " s\n"

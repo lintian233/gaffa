@@ -43,6 +43,7 @@ struct SearchRunInfo {
   std::size_t raw_peak_count = 0;
   bool complete = true;
   std::vector<std::string> warnings;
+  std::size_t workspace_bytes = 0;
 };
 
 struct ObservationCheck {

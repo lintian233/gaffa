@@ -1,0 +1,59 @@
+# All backend and configuration groups. Remove backends you do not need.
+version: 2
+input: PSR03_PT20240141_20250111_G20.0-0.2-swiftcal-M01_filtool_01.fil
+
+dm:
+  - {low: 700, step: 0.5, count: 128}
+  - {low: 764, step: 1, count: 128}
+
+search:
+  snr_threshold: 8.0
+  native-cpu:
+    ranges:
+      - {period: [1s, 2s], bins: [128, 256]}
+  native-cuda:
+    duty_cycle_max: 0.40
+    width_trial_spacing: 1.5
+    reduction: {top_k: 100, max_groups: 10000, frequency_tolerance_hz: 0.02}
+    ranges:
+      - {period: [20ms, 100ms], bins: [64, 128]}
+      - {period: [100ms, 1s], bins: [128, 256]}
+  loki-cuda:
+    window: zero-pad
+    reduction: {top_k: 100, max_groups: 10000, phase_tolerance_cycles: 0.1}
+    ranges:
+      - period: [100ms, 2s]
+        bins: [128, 256]
+        accel: [-5, 5]       # m/s^2
+        jerk: [-0.02, 0.02]  # m/s^3
+  coherent-cuda:
+    snr_threshold: 10.0
+    duty_cycle_max: 0.20
+    ranges:
+      - {period: [20ms, 1s], harmonics: 32}
+
+preprocess: {kind: auto}
+
+execution:
+  devices: [0, 1]
+  dm_tile_size: 16
+  dedispersion: {backend: cuda-subband, device: 0, subband_channels: 32, ndm_per_nominal: 32}
+  native-cuda: {max_peak_memory: 4GiB}
+  loki-cuda: {devices: [1]}
+  coherent-cuda: {frequency_chunk_size: 8192, max_workspace_memory: 4GiB}
+  limits: {max_peaks_per_dm: 100000, max_total_raw_peaks: 2000000}
+
+candidate:
+  grouping: {max_phase_distance_cycles: 0.05, merge_widths: true}
+  clustering: {max_phase_distance_cycles: 0.1, max_dm_distance: 50, merge_widths: true}
+  harmonic:
+    max_harmonic: 16
+    denominator_max: 5
+    frequency_tolerance_bins: null
+    phase_distance_max: 1.0
+    dm_distance_max: 3.0
+    use_snr_consistency: false
+    snr_distance_max: 3.0
+  selection: {snr_min: 0, max_candidates: 0}
+
+output: {cand: results/observation, print_candidates: 64, overwrite: false}

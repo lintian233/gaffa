@@ -292,12 +292,14 @@ void apply_search_options(const YAML::Node& node, const std::string& path,
   require_map(node, path);
   if (group) {
     reject_unknown_keys(node, {"ranges", "snr_threshold", "duty_cycle_max",
-                                "width_trial_spacing", "window", "reduction"}, path);
+                                "width_trial_spacing", "window", "reduction",
+                                "harmonics"}, path);
   } else {
     reject_unknown_keys(node, {"period", "bins", "duty_cycle_max",
                                 "width_trial_spacing", "window", "reduction",
-                                "accel", "jerk"}, path);
+                                "accel", "jerk", "harmonics"}, path);
   }
+  const bool coherent = range.backend == Backend::CoherentCuda;
   const bool loki = range.backend == Backend::LokiCuda;
   const auto require_backend = [&](const char* key, bool applicable) {
     if (!applicable && node[key]) {
@@ -305,9 +307,13 @@ void apply_search_options(const YAML::Node& node, const std::string& path,
                                   backend_name(range.backend));
     }
   };
+  for (const auto* key : {"width_trial_spacing", "reduction", "bins"}) {
+    require_backend(key, !coherent);
+  }
   for (const auto* key : {"window", "accel", "jerk"}) {
     require_backend(key, loki);
   }
+  require_backend("harmonics", coherent);
 
   range.duty_cycle_max = optional_scalar<double>(
       node, "duty_cycle_max", range.duty_cycle_max, path + ".duty_cycle_max");
@@ -318,6 +324,7 @@ void apply_search_options(const YAML::Node& node, const std::string& path,
         scalar<std::string>(node["window"], path + ".window"), path + ".window");
   }
   if (node["reduction"]) range.reduction = parse_reduction(node["reduction"], path + ".reduction", range.backend);
+  if (node["harmonics"]) range.harmonics = scalar<int>(node["harmonics"], path + ".harmonics");
   if (group) {
     range.snr_threshold = optional_scalar<float>(
         node, "snr_threshold", range.snr_threshold, path + ".snr_threshold");
@@ -328,10 +335,12 @@ void apply_search_options(const YAML::Node& node, const std::string& path,
   require_pair(period, path + ".period");
   range.period_min = parse_seconds(period[0], path + ".period[0]");
   range.period_max = parse_seconds(period[1], path + ".period[1]");
-  const auto bins = required_node(node, "bins", path + ".bins");
-  require_pair(bins, path + ".bins");
-  range.bins_min = nonnegative_size(bins[0], path + ".bins[0]");
-  range.bins_max = nonnegative_size(bins[1], path + ".bins[1]");
+  if (!coherent) {
+    const auto bins = required_node(node, "bins", path + ".bins");
+    require_pair(bins, path + ".bins");
+    range.bins_min = nonnegative_size(bins[0], path + ".bins[0]");
+    range.bins_max = nonnegative_size(bins[1], path + ".bins[1]");
+  }
   if (node["accel"]) range.motion.accel = parse_motion_range(node["accel"], path + ".accel");
   if (node["jerk"]) range.motion.jerk = parse_motion_range(node["jerk"], path + ".jerk");
 }
@@ -340,7 +349,7 @@ void parse_search(const YAML::Node& root, Config& config) {
   const YAML::Node search = required_node(root, "search", "search");
   require_map(search, "search");
   reject_unknown_keys(search, {"snr_threshold", "native-cpu", "native-cuda",
-                               "loki-cuda"}, "search");
+                               "loki-cuda", "coherent-cuda"}, "search");
   const float threshold = optional_scalar<float>(search, "snr_threshold", 7.5F, "search.snr_threshold");
   if (!std::isfinite(threshold)) {
     throw std::invalid_argument("search.snr_threshold must be finite");
@@ -401,11 +410,12 @@ void parse_execution(const YAML::Node& node, Config& config) {
   const std::string path = "execution";
   require_map(node, path);
   reject_unknown_keys(node, {"devices", "dm_tile_size", "dedispersion", "native-cuda",
-                             "loki-cuda", "limits"}, path);
+                             "loki-cuda", "coherent-cuda", "limits"}, path);
   if (node["devices"]) {
     const auto devices = parse_devices(node["devices"], path + ".devices");
     config.native_cuda_devices = devices;
     config.loki_cuda_devices = devices;
+    config.coherent_cuda_devices = devices;
   }
   if (node["dm_tile_size"]) {
     config.dm_tile_size = nonnegative_size(node["dm_tile_size"], path + ".dm_tile_size");
@@ -437,6 +447,18 @@ void parse_execution(const YAML::Node& node, Config& config) {
     }
   }
   parse_backend_resources("loki-cuda", config.loki_cuda_devices, {"devices"});
+  if (const auto coherent = parse_backend_resources(
+          "coherent-cuda", config.coherent_cuda_devices,
+          {"devices", "max_workspace_memory", "frequency_chunk_size"})) {
+    if (coherent["max_workspace_memory"]) {
+      config.resources.coherent_workspace_bytes =
+          byte_size(coherent["max_workspace_memory"], "execution.coherent-cuda.max_workspace_memory");
+    }
+    if (coherent["frequency_chunk_size"]) {
+      config.resources.coherent_frequency_chunk_size =
+          nonnegative_size(coherent["frequency_chunk_size"], "execution.coherent-cuda.frequency_chunk_size");
+    }
+  }
   if (const auto limits = node["limits"]) {
     const auto key = path + ".limits";
     require_map(limits, key);

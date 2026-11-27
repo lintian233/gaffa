@@ -14,6 +14,7 @@ tests/data/
 !tests/data/
 tests/data/*
 !tests/data/example.yaml
+!tests/data/example-full.yaml
 .pytest_cache/
 .coverage
 .coverage.*

@@ -346,12 +346,22 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/check_gaffa_search_pipeline.py"
       $<TARGET_FILE:gaffa_search>
   )
-  add_test(NAME GaffaSearchPipeline.NativeCudaDefaults
+  add_test(NAME GaffaSearchPipeline.NativeAndCoherentCuda
     COMMAND "${Python_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/check_gaffa_search_pipeline.py"
       $<TARGET_FILE:gaffa_search> cuda)
-  set_tests_properties(GaffaSearchPipeline.NativeCudaDefaults
+  set_tests_properties(GaffaSearchPipeline.NativeAndCoherentCuda
     PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME GaffaSearchPipeline.CoherentGeometryCheck
+    COMMAND "${Python_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/check_gaffa_search_pipeline.py"
+      $<TARGET_FILE:gaffa_search> coherent-geometry)
+  add_test(NAME GaffaSearchPipeline.CoherentTwoGpuPeakBudget
+    COMMAND "${Python_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/check_gaffa_search_pipeline.py"
+      $<TARGET_FILE:gaffa_search> coherent-peak-budget)
+  set_tests_properties(GaffaSearchPipeline.CoherentGeometryCheck
+    GaffaSearchPipeline.CoherentTwoGpuPeakBudget PROPERTIES SKIP_RETURN_CODE 77)
   if(GAFFA_ENABLE_LOKI)
     add_test(NAME GaffaSearchPipeline.LokiDefaultsAndMixedBackends
       COMMAND "${Python_EXECUTABLE}"

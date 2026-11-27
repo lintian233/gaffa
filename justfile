@@ -53,7 +53,7 @@ build-cli-loki: configure-loki-release
 run-search config="tests/data/example.yaml": build-cli
     {{ dev_env }} {{ release_dir }}/gaffa_search --config "{{ config }}"
 
-run-search-loki config: build-cli-loki
+run-search-loki config="tests/data/example-full.yaml": build-cli-loki
     {{ dev_env }} {{ loki_release_dir }}/gaffa_search --config "{{ config }}"
 
 install: deps-debug
