@@ -1,9 +1,9 @@
 #include "gaffa/preprocessing_cuda.h"
 
 #include "gaffa/cuda_memory.h"
+#include "detail/cuda_stream.h"
 #include "presto_cuda.h"
 
-#include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -127,22 +127,6 @@ void validate_program_options(const CudaPreprocessProgramOptions& options) {
   if (options.device_id < 0) {
     throw std::invalid_argument(
         "CUDA preprocessing program device_id must be >= 0");
-  }
-}
-
-void validate_stream_for_current_device(cudaStream_t stream) {
-  if (stream == nullptr) {
-    return;
-  }
-
-  CUcontext current_context = nullptr;
-  CUcontext stream_context = nullptr;
-  const CUresult current_status = cuCtxGetCurrent(&current_context);
-  const CUresult stream_status = cuStreamGetCtx(stream, &stream_context);
-  if (current_status != CUDA_SUCCESS || stream_status != CUDA_SUCCESS ||
-      current_context == nullptr || stream_context != current_context) {
-    throw std::invalid_argument(
-        "CUDA preprocessing stream must belong to the program device");
   }
 }
 
@@ -750,7 +734,9 @@ CudaPreprocessProgram::CudaPreprocessProgram(
   impl_->workspace_shape = build.workspace_shape;
 
   check_cuda(cudaSetDevice(program_options.device_id), "cudaSetDevice");
-  validate_stream_for_current_device(execution_options.stream);
+  if (!detail::stream_matches_current_context(execution_options.stream)) {
+    throw std::invalid_argument("CUDA preprocessing stream must belong to the program device");
+  }
   impl_->device_id = program_options.device_id;
   if (build.presto_tsamp) {
     impl_->presto = std::make_unique<detail::PrestoCuda>(

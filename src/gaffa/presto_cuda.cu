@@ -183,6 +183,42 @@ __global__ void reduce_mean(const double* parts, int count, int n, double* mean)
   if (threadIdx.x == 0) *mean = total / n;
 }
 
+__global__ void sum_spectral_power(const cufftComplex* spectrum, int bins,
+                                    double* parts) {
+  using Reduce = cub::BlockReduce<double, kThreads>;
+  __shared__ Reduce::TempStorage temp;
+  const auto first = std::size_t(blockIdx.x) * kItems + 1;
+  double sum = 0;
+  for (auto i = first + threadIdx.x; i < first + kItems &&
+       i < static_cast<std::size_t>(bins); i += blockDim.x) {
+    const auto a = spectrum[i];
+    sum += double(a.x) * a.x + double(a.y) * a.y;
+  }
+  const auto total = Reduce(temp).Sum(sum);
+  if (threadIdx.x == 0) parts[blockIdx.x] = total;
+}
+
+__global__ void set_spectral_scale(cufftComplex* spectrum, const double* parts,
+                                    int count, int n, double* scale, int* status) {
+  using Reduce = cub::BlockReduce<double, kThreads>;
+  __shared__ Reduce::TempStorage temp;
+  double sum = 0;
+  for (int i = threadIdx.x; i < count; i += blockDim.x) sum += parts[i];
+  const auto total = Reduce(temp).Sum(sum);
+  if (threadIdx.x == 0) {
+    spectrum[0] = {0, 0};
+    // Parseval for C2R/N, time-domain unit variance, then R2C/sqrt(N).
+    // Both DC and the (already zeroed) even Nyquist bin have no power here.
+    const double power = 2 * total / n;
+    if (!(power > 0) || !isfinite(power)) {
+      atomicCAS(status, 0, static_cast<int>(PreprocessStatus::InvalidPrestoPower));
+      *scale = 0;
+    } else {
+      *scale = 1 / sqrt(power);
+    }
+  }
+}
+
 __global__ void demean(const float* src, float* dst, int n, const double* mean) {
   const auto i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < static_cast<std::size_t>(n)) dst[i] = static_cast<float>(src[i] - *mean);
@@ -208,13 +244,19 @@ void upload(CudaDeviceBuffer<T>& device, const std::vector<T>& source) {
 }  // namespace
 
 struct PrestoCuda::Impl {
-  Impl(std::size_t samples, double tsamp, int device_id, cudaStream_t queue)
+  Impl(std::size_t samples, double tsamp, int device_id, cudaStream_t queue,
+       PrestoOutput output)
       : geometry(make_geometry(samples, tsamp)), n(static_cast<int>(samples)),
         bins(n / 2 + 1), nparts((n - 1) / kItems + 1), device(device_id),
         stream(queue) {
-    const int stride = n % 2 == 0 ? n : 2 * bins;
-    work_bytes = std::max(forward.prepare(CUFFT_R2C, n, stride, bins, stream),
-                          inverse.prepare(CUFFT_C2R, n, stride, bins, stream));
+    const bool time_series = output == PrestoOutput::TimeSeries;
+    const int stride = time_series && n % 2 == 0 ? n : 2 * bins;
+    work_bytes = forward.prepare(CUFFT_R2C, n, stride, bins, stream);
+    if (time_series) {
+      inverse = std::make_unique<FftHandle>();
+      work_bytes = std::max(work_bytes,
+                            inverse->prepare(CUFFT_C2R, n, stride, bins, stream));
+    }
     const std::size_t buffers = sizeof(cufftComplex) * bins +
         (sizeof(Band) + sizeof(float)) * geometry.bands.size() +
         sizeof(Span) * geometry.spans.size() + sizeof(double) * (nparts + 1);
@@ -230,7 +272,8 @@ struct PrestoCuda::Impl {
   std::size_t work_bytes = 0;
   std::size_t total_bytes = 0;
   CudaDeviceBuffer<std::byte> work;
-  FftHandle forward, inverse;
+  FftHandle forward;
+  std::unique_ptr<FftHandle> inverse;
   CudaDeviceBuffer<cufftComplex> spectrum;
   CudaDeviceBuffer<Band> bands;
   CudaDeviceBuffer<Span> spans;
@@ -239,8 +282,9 @@ struct PrestoCuda::Impl {
   bool submitted = false;
 };
 
-PrestoCuda::PrestoCuda(std::size_t n, double tsamp, int device, cudaStream_t stream)
-    : impl_(std::make_unique<Impl>(n, tsamp, device, stream)) {}
+PrestoCuda::PrestoCuda(std::size_t n, double tsamp, int device, cudaStream_t stream,
+                       PrestoOutput output)
+    : impl_(std::make_unique<Impl>(n, tsamp, device, stream, output)) {}
 
 PrestoCuda::~PrestoCuda() {
   int previous = 0;
@@ -261,7 +305,9 @@ void PrestoCuda::allocate() {
   s.work = CudaDeviceBuffer<std::byte>(s.work_bytes);
   if (s.work.size() != 0) {
     check_fft(cufftSetWorkArea(s.forward.value, s.work.data()), "bind PRESTO R2C work area");
-    check_fft(cufftSetWorkArea(s.inverse.value, s.work.data()), "bind PRESTO C2R work area");
+    if (s.inverse) {
+      check_fft(cufftSetWorkArea(s.inverse->value, s.work.data()), "bind PRESTO C2R work area");
+    }
   }
   s.spectrum = CudaDeviceBuffer<cufftComplex>(s.bins);
   upload(s.bands, s.geometry.bands);
@@ -272,28 +318,50 @@ void PrestoCuda::allocate() {
   s.geometry = {};
 }
 
-void PrestoCuda::enqueue(float* row, int* status) {
+void PrestoCuda::enqueue_whitening(const float* row, float* fft_input, int* status) {
   auto& s = *impl_;
   s.submitted = true;
   auto* spec = s.spectrum.data();
-  auto* real = s.n % 2 == 0 ? row : reinterpret_cast<float*>(spec);
   const int blocks = (s.n - 1) / kThreads + 1;
   sum_parts<<<s.nparts, kThreads, 0, s.stream>>>(row, s.n, s.parts.data());
   check(cudaGetLastError(), "PRESTO partial sums");
   reduce_mean<<<1, kThreads, 0, s.stream>>>(s.parts.data(), s.nparts, s.n, s.mean.data());
   check(cudaGetLastError(), "PRESTO mean");
-  demean<<<blocks, kThreads, 0, s.stream>>>(row, real, s.n, s.mean.data());
+  demean<<<blocks, kThreads, 0, s.stream>>>(row, fft_input, s.n, s.mean.data());
   check(cudaGetLastError(), "PRESTO demean");
-  check_fft(cufftExecR2C(s.forward.value, real, spec), "execute PRESTO R2C");
+  check_fft(cufftExecR2C(s.forward.value, fft_input, spec), "execute PRESTO R2C");
   estimate_bands<<<s.bands.size(), kBandThreads, 0, s.stream>>>(
       spec, s.bands.data(), s.powers.data(), status);
   check(cudaGetLastError(), "PRESTO band powers");
   scale_spectrum<<<s.spans.size(), kBandThreads, 0, s.stream>>>(
       spec, s.n, s.spans.data(), s.powers.data(), status);
   check(cudaGetLastError(), "PRESTO spectrum scale");
-  check_fft(cufftExecC2R(s.inverse.value, spec, real), "execute PRESTO C2R");
+}
+
+void PrestoCuda::enqueue(float* row, int* status) {
+  auto& s = *impl_;
+  if (!s.inverse) throw std::logic_error("PRESTO was prepared for spectrum output");
+  auto* spec = s.spectrum.data();
+  auto* real = s.n % 2 == 0 ? row : reinterpret_cast<float*>(spec);
+  enqueue_whitening(row, real, status);
+  check_fft(cufftExecC2R(s.inverse->value, spec, real), "execute PRESTO C2R");
+  const int blocks = (s.n - 1) / kThreads + 1;
   restore<<<blocks, kThreads, 0, s.stream>>>(real, row, s.n, status);
   check(cudaGetLastError(), "PRESTO inverse scale");
+}
+
+PrestoSpectrum PrestoCuda::enqueue_spectrum(const float* row, int* status) {
+  auto& s = *impl_;
+  if (s.inverse) throw std::logic_error("PRESTO was prepared for time-series output");
+  auto* spec = s.spectrum.data();
+  enqueue_whitening(row, reinterpret_cast<float*>(spec), status);
+  const int parts = (s.bins - 2) / kItems + 1;
+  sum_spectral_power<<<parts, kThreads, 0, s.stream>>>(spec, s.bins, s.parts.data());
+  check(cudaGetLastError(), "PRESTO spectral power");
+  set_spectral_scale<<<1, kThreads, 0, s.stream>>>(
+      spec, s.parts.data(), parts, s.n, s.mean.data(), status);
+  check(cudaGetLastError(), "PRESTO spectral normalisation");
+  return {spec, s.mean.data()};
 }
 
 void PrestoCuda::mark_synchronized() noexcept { impl_->submitted = false; }
